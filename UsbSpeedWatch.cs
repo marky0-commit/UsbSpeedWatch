@@ -109,7 +109,7 @@ namespace UsbSpeedWatch
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
         static extern int CM_Get_Device_Interface_List_SizeW(out uint len, ref Guid guid, string devID, uint flags);
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-        static extern int CM_Get_Device_Interface_ListW(ref Guid guid, string devID, StringBuilder buf, uint len, uint flags);
+        static extern int CM_Get_Device_Interface_ListW(ref Guid guid, string devID, IntPtr buf, uint len, uint flags);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -173,10 +173,16 @@ namespace UsbSpeedWatch
             uint size;
             Guid g = GUID_USB_HUB;
             if (CM_Get_Device_Interface_List_SizeW(out size, ref g, null, 0) != 0) return list;
-            var sb = new StringBuilder((int)size);
-            if (CM_Get_Device_Interface_ListW(ref g, null, sb, size, 0) != 0) return list;
-            foreach (string s in sb.ToString().Split('\0'))
-                if (s.Length > 0) list.Add(s);
+            // Raw buffer: StringBuilder marshaling stops at the first NUL, which
+            // hides every hub after the first on machines with two controllers.
+            IntPtr buf = Marshal.AllocHGlobal((int)size * 2);
+            try
+            {
+                if (CM_Get_Device_Interface_ListW(ref g, null, buf, size, 0) != 0) return list;
+                foreach (string s in Marshal.PtrToStringUni(buf, (int)size).Split('\0'))
+                    if (s.Length > 0) list.Add(s);
+            }
+            finally { Marshal.FreeHGlobal(buf); }
             return list;
         }
 
@@ -757,6 +763,8 @@ namespace UsbSpeedWatch
         readonly History _history;
         readonly Targets _targets;
         readonly Action<UsbDevice, int> _onTarget;
+        readonly ListViewGroup _storageGroup = new ListViewGroup("USB storage");
+        readonly ListViewGroup _otherGroup = new ListViewGroup("Other USB devices");
         List<UsbDevice> _devices = new List<UsbDevice>();
 
         public ViewerForm(History history, Targets targets, Action<UsbDevice, int> onTarget)
@@ -778,6 +786,9 @@ namespace UsbSpeedWatch
             _list.Columns.Add("Best seen", 95);
             _list.Columns.Add("Auto-retry", 95);
             _list.Columns.Add("Verdict", 240);
+            _list.ShowGroups = true;
+            _list.Groups.Add(_storageGroup);
+            _list.Groups.Add(_otherGroup);
             _list.MouseUp += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Right) ShowRowMenu(e.Location); };
 
             var top = new Panel();
@@ -804,6 +815,7 @@ namespace UsbSpeedWatch
 
             _list.BeginUpdate();
             _list.Items.Clear();
+            int storageCount = 0;
             foreach (UsbDevice d in _devices)
             {
                 if (d.IsHub) continue;
@@ -811,6 +823,8 @@ namespace UsbSpeedWatch
                 string verdict = d.IsStorage ? SpeedText.Verdict(d, _history.Best(d), out sev) : "not storage (speed not judged)";
                 var item = new ListViewItem(d.Name);
                 item.Tag = d;
+                item.Group = d.IsStorage ? _storageGroup : _otherGroup;
+                if (d.IsStorage) storageCount++;
                 item.SubItems.Add(SpeedText.Speed(d.Mbps));
                 item.SubItems.Add(SpeedText.Link(d.Speed));
                 item.SubItems.Add(SpeedText.Speed(_history.Best(d)));
@@ -821,8 +835,8 @@ namespace UsbSpeedWatch
                 _list.Items.Add(item);
             }
             _list.EndUpdate();
-            _status.Text = _list.Items.Count + " device(s), updated " + DateTime.Now.ToString("HH:mm:ss") +
-                           "  ·  right-click a storage device to auto-reconnect it";
+            _status.Text = storageCount + " storage, " + (_list.Items.Count - storageCount) + " other · updated " +
+                           DateTime.Now.ToString("HH:mm:ss") + "  ·  right-click a storage device to auto-reconnect";
         }
 
         void ShowRowMenu(Point where)

@@ -25,7 +25,8 @@ back in — or use another port — until it negotiates properly.
   Click it to dismiss.
 - **Double-click the tray icon** (or right-click → *Show connected devices*)
   for a live list of every USB device, its link speed, and the best speed that
-  drive has ever negotiated.
+  drive has ever negotiated. The list is split into **USB storage** and
+  **Other USB devices**.
 - **Right-click a storage device in that list** to auto-reconnect it:
   - *Reconnect until 480 Mbps / 5 Gbps / 10 Gbps* — the app power-cycles the
     drive's USB port after it links slower than that, up to 6 tries per plug,
@@ -63,7 +64,7 @@ If you decline, nothing is changed and the drive is only reported.
 ## Files
 
     usb-speed-watch/
-      UsbSpeedWatch.exe   the app (single file, ~20 KB)
+      UsbSpeedWatch.exe   the app (single file, ~40 KB)
       UsbSpeedWatch.cs    source
       build.ps1           rebuild with Windows' built-in compiler
       README.md           this file
