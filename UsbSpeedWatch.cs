@@ -1028,7 +1028,7 @@ namespace UsbSpeedWatch
 
         // High-contrast warm charcoal in dark mode, crisp warm paper in light mode.
         public static Color WindowBg { get { return IsDark ? Color.FromArgb(24, 22, 20) : Color.FromArgb(247, 243, 236); } }
-        public static Color CardBg { get { return IsDark ? Color.FromArgb(34, 31, 28) : Color.FromArgb(255, 255, 255); } }
+        public static Color CardBg { get { return IsDark ? Color.FromArgb(34, 31, 28) : Color.FromArgb(247, 243, 236); } }
         public static Color Border { get { return IsDark ? Color.FromArgb(72, 66, 60) : Color.FromArgb(198, 189, 178); } }
         public static Color PopupBorder { get { return IsDark ? Color.FromArgb(98, 90, 82) : Color.FromArgb(166, 156, 144); } }
         public static Color ButtonBg { get { return IsDark ? Color.FromArgb(38, 35, 32) : Color.FromArgb(255, 255, 255); } }
@@ -1239,7 +1239,7 @@ namespace UsbSpeedWatch
 
             Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
             int margin = (int)(18 * _scale);
-            InitWindowChrome(new Rectangle(wa.Right - w - margin, wa.Bottom - y - margin, w, y), UiTheme.CardBg);
+            InitWindowChrome(new Rectangle(wa.Right - w - margin, wa.Bottom - y - margin, w, y), UiTheme.WindowBg);
 
             _close = new System.Windows.Forms.Timer();
             _close.Interval = 9000;
