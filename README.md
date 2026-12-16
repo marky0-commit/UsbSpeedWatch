@@ -50,21 +50,22 @@ listed in the window but stay quiet.
 ## Auto-reconnect needs administrator rights
 
 Windows only allows a port power-cycle (`IOCTL_USB_HUB_CYCLE_PORT`) or a
-disable/enable restart when the caller is elevated. The app does not ask for
+device restart (`DICS_PROPCHANGE`) when the caller is elevated. The app does not ask for
 admin at every launch:
 
 1. Pick a target speed for a drive in the list.
 2. The app asks once for permission.
-3. With a single UAC prompt it creates a logon task (highest privileges, no UAC
-   prompt later), removes the old Run-key autostart, and restarts itself
+3. With a single UAC prompt it copies itself to `%ProgramFiles%\UsbSpeedWatch\`,
+   creates a logon task (highest privileges, no UAC prompt later, allowed on
+   battery with no timeout), removes the old Run-key autostart, and restarts
    elevated.
 
 If you decline, nothing is changed and the drive is only reported.
 
 ## Files
 
-    usb-speed-watch/
-      UsbSpeedWatch.exe   the app (single file, ~40 KB)
+    UsbSpeedWatch/
+      UsbSpeedWatch.exe   the app (single file, ~55 KB)
       UsbSpeedWatch.cs    source
       build.ps1           rebuild with Windows' built-in compiler
       README.md           this file
@@ -78,7 +79,8 @@ Data lives in `%LOCALAPPDATA%\UsbSpeedWatch\`:
 
 ## How it works
 
-Raw USB hub IOCTLs (`IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX`) are issued
+Raw USB hub IOCTLs (`IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX` and
+`IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2`) are issued
 to every hub port, the same way USBView does it. That returns the real
 negotiated speed, plus the device descriptor (VID/PID, USB version, strings).
 Storage devices are identified from the USB registry tree (`USBSTOR` /
@@ -96,18 +98,20 @@ drive has no history yet; it learns the best speed the first time that drive is
 plugged in at that speed. A USB 3 device that reports USB 3.x capability but
 sits at 480 Mbps is flagged immediately, without history.
 
-Auto-reconnect (opt-in per drive) first tries the hub's port power-cycle. If the
-hub does not support it, it falls back to the same disable/enable that Device
-Manager does. Both force a full re-enumeration, which is when the device picks
-its link speed again. Attempts are spaced ~12 s apart, capped at 6, and stop as
-soon as the target is reached.
+Auto-reconnect (opt-in per drive with a hardware serial number) first asks
+Windows to safely flush and unmount the drive (`CM_Query_And_Remove_SubTreeW`),
+skipping the reset if files are open or if it is a system volume. It then tries
+the hub's port power-cycle, falling back to a single non-persistent device
+restart (`DICS_PROPCHANGE`). Attempts are spaced 8–12 s apart (checked on a
+4 s timer only while reconnecting), capped at 6, and stop as soon as the target
+is reached.
 
 ## Command line
 
     UsbSpeedWatch.exe            run in tray (normal)
     UsbSpeedWatch.exe -view      run and open the device list
     UsbSpeedWatch.exe -test      show one sample notification, then exit
-    UsbSpeedWatch.exe -dump      scan once, write %LOCALAPPDATA%\UsbSpeedWatch\last-scan.txt, exit
+    UsbSpeedWatch.exe -dump      scan once, update devices.txt and write %LOCALAPPDATA%\UsbSpeedWatch\last-scan.txt, exit
     USBSPEEDWATCH_DEBUG=1        set before launch to log scan/event lines to error.log
 
 ## Rebuild
@@ -116,27 +120,35 @@ soon as the target is reached.
 
 Uses `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` (ships with
 Windows). No SDK, no NuGet, no runtime install. Requires Windows x64 with
-.NET Framework 4.8 (present on Windows 10/11).
+.NET Framework 4.8 (present on Windows 10/11). If elevated autostart is
+enabled, toggle *Start with Windows* off and back on from the new build (or
+copy `UsbSpeedWatch.exe` into `%ProgramFiles%\UsbSpeedWatch\`) so the logon
+task uses the updated binary.
 
 ## Uninstall
 
 1. Tray → *Start with Windows* (turn off), then tray → *Exit*.
 2. If a task remains, delete it: `schtasks /Delete /TN UsbSpeedWatch /F` from an
    administrator prompt.
-3. Delete the `usb-speed-watch` folder.
+3. Delete the `UsbSpeedWatch` folder (and `%ProgramFiles%\UsbSpeedWatch` if
+   elevated autostart was enabled).
 4. Delete `%LOCALAPPDATA%\UsbSpeedWatch`.
 
 ## Limits
 
 - It reports the **link speed**, not a benchmark. A 480 Mbps link is ~60 MB/s
-  at best; a slow drive can still be slow at 480 Mbps.
-- SuperSpeed is reported from the negotiated USB protocol: 5 Gbps for USB 3.x
-  Gen 1, `10 Gbps+` for Gen 2. USB 3.2 Gen 2x2 (20 Gbps) is not distinguished.
-  A device can link at 5 Gbps and still benchmark lower (bridge or drive limit).
-- The first-ever plug of a drive may be judged before Windows finishes
-  installing it; the follow-up scans catch it and notify then.
-- Auto-reconnect is a port reset: every attempt drops the drive for a few
-  seconds. Don't use it on a drive with open files. Some devices ignore resets
-  and stay at the speed they picked, so the app gives up after 6 tries.
+  raw signaling rate (real-world throughput is lower due to protocol overhead);
+  a slow drive can still be slow at 480 Mbps.
+- SuperSpeed is reported from the negotiated USB protocol flags: 5 Gbps for
+  SuperSpeed (Gen 1), `10 Gbps+` for SuperSpeed+ (Gen 2). USB 3.2 Gen 2x2
+  (20 Gbps) is not distinguished. A device can link at 5 Gbps and still
+  benchmark lower (bridge or drive limit).
+- The first-ever plug of a drive may be classified as non-storage until Windows
+  finishes installing its driver; follow-up scans detect when it becomes storage
+  and notify then.
+- Auto-reconnect requires a drive with a hardware serial number and an elevated
+  instance running under the same user account. Every attempt drops the drive
+  for a few seconds; drives with open files are skipped. Some devices ignore
+  resets and stay at the speed they picked, so the app gives up after 6 tries.
 - Autostart uses the `HKCU\...\Run` key, or a logon task named `UsbSpeedWatch`
   when running elevated.

@@ -18,30 +18,57 @@ namespace UsbSpeedWatch
     {
         public string HubPath;
         public int Port;
-        public byte Speed;          // 0 low, 1 full, 2 high, 3 super
+        public byte Speed;          // 0 low, 1 full, 2 high, 3 super, 4 super+
         public ushort Vid, Pid, BcdUsb;
         public byte DeviceClass;
         public bool IsHub;
+        public bool IsSuperSpeedCapable;
+        public bool IsSuperSpeedPlusCapable;
         public string Product, Serial;
         public string Name;
         public bool IsStorage;
+
+        public bool HasSerial { get { return !string.IsNullOrEmpty(Serial); } }
 
         public string Key
         {
             get
             {
-                string id = (Serial != null && Serial.Length > 0) ? Serial : ("loc:" + HubPath + "#" + Port.ToString());
+                string id = HasSerial ? Serial : ("loc:" + HubPath + "#" + Port.ToString());
                 return string.Format("{0:X4}&{1:X4}&{2}", Vid, Pid, id);
             }
         }
 
-        public int Mbps { get { return Speed == 0 ? 1 : (Speed == 1 ? 12 : (Speed == 2 ? 480 : (Speed == 3 ? 5000 : 10000))); } }
+        public int Mbps
+        {
+            get
+            {
+                switch (Speed)
+                {
+                    case 0: return 1;
+                    case 1: return 12;
+                    case 2: return 480;
+                    case 3: return 5000;
+                    case 4: return 10000;
+                    default: return 0;
+                }
+            }
+        }
+    }
+
+    class ScanResult
+    {
+        public List<UsbDevice> Devices = new List<UsbDevice>();
+        public HashSet<string> FailedHubs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public bool HubEnumFailed;
     }
 
     static class SpeedText
     {
         public static string Speed(int mbps)
         {
+            if (mbps <= 0) return "Unknown";
+            if (mbps == 1) return "1.5 Mbps";
             if (mbps >= 10000) return "10 Gbps+";
             if (mbps >= 5000) return "5 Gbps";
             if (mbps >= 1000) return (mbps / 1000.0).ToString("0.#") + " Gbps";
@@ -63,8 +90,9 @@ namespace UsbSpeedWatch
 
         public static string Throughput(int mbps)
         {
-            double mbs = mbps / 8.0;
-            return "~" + (mbs >= 10 ? mbs.ToString("0") : mbs.ToString("0.#")) + " MB/s max";
+            double actual = mbps == 1 ? 1.5 : mbps;
+            double mbs = actual / 8.0;
+            return "~" + (mbs >= 10 ? mbs.ToString("0") : mbs.ToString("0.#")) + " MB/s raw";
         }
 
         // Returns advice + severity (0 normal, 1 warn)
@@ -81,13 +109,14 @@ namespace UsbSpeedWatch
                 severity = 1;
                 return "Very slow USB 1.x link. Replug, or change port / cable.";
             }
-            if (d.BcdUsb >= 0x0300 && d.Mbps < 5000)
+            if ((d.IsSuperSpeedCapable || d.BcdUsb >= 0x0300) && d.Mbps < 5000)
             {
                 severity = 1;
                 return "USB 3 device on a USB 2 link. Try a USB 3 port and a shorter cable.";
             }
             if (d.Mbps >= 10000) return "SuperSpeed+ (10 Gbps or higher). Nothing to fix.";
-            if (d.Mbps >= 5000) return "SuperSpeed. Nothing to fix.";
+            if (d.Mbps >= 5000)
+                return d.IsSuperSpeedPlusCapable ? "SuperSpeed (5 Gbps; drive supports 10 Gbps+)." : "SuperSpeed. Nothing to fix.";
             return "Normal USB 2 speed.";
         }
     }
@@ -95,6 +124,8 @@ namespace UsbSpeedWatch
     // ------------------------------------------------------------------
     // Raw USB hub scan (no WMI, no polling)
     // ------------------------------------------------------------------
+    enum PortIdentity { Unavailable, Match, Mismatch }
+
     static class UsbScanner
     {
         const uint GENERIC_WRITE = 0x40000000;
@@ -103,8 +134,18 @@ namespace UsbSpeedWatch
         const uint IOCTL_CONN_EX = 0x00220448;
         const uint IOCTL_CONN_EX_V2 = 0x0022045C;
         const uint IOCTL_DESCRIPTOR = 0x00220410;
+        const int CR_BUFFER_SMALL = 0x1A;
 
         static readonly Guid GUID_USB_HUB = new Guid("F18A0E88-C30C-11D0-8815-00A0C906BED8");
+
+        class CachedStrings
+        {
+            public string Product;
+            public string Serial;
+        }
+
+        static readonly object _cacheLock = new object();
+        static readonly Dictionary<string, CachedStrings> _stringCache = new Dictionary<string, CachedStrings>(StringComparer.OrdinalIgnoreCase);
 
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
         static extern int CM_Get_Device_Interface_List_SizeW(out uint len, ref Guid guid, string devID, uint flags);
@@ -117,123 +158,282 @@ namespace UsbSpeedWatch
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool DeviceIoControl(IntPtr h, uint code, byte[] inBuf, uint inSize, byte[] outBuf, uint outSize, out uint returned, IntPtr overlapped);
 
-        public static List<UsbDevice> Scan()
+        public static ScanResult Scan()
         {
-            var result = new List<UsbDevice>();
-            foreach (string hub in HubPaths())
+            var res = new ScanResult();
+            bool enumFailed;
+            List<string> hubs = HubPaths(out enumFailed);
+            res.HubEnumFailed = enumFailed;
+
+            var buf = new byte[4096];
+            var v2Buf = new byte[16];
+            var descReq = new byte[12 + 255];
+            var descOut = new byte[12 + 255];
+            var seenCacheKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string hub in hubs)
             {
                 IntPtr h = CreateFileW(hub, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-                if (h == new IntPtr(-1)) continue;     // hub busy or gone
+                if (h == new IntPtr(-1))
+                {
+                    res.FailedHubs.Add(hub);
+                    continue;     // hub busy or gone
+                }
                 try
                 {
-                    var buf = new byte[4096];
+                    Array.Clear(buf, 0, 76);
                     uint ret;
-                    if (!DeviceIoControl(h, IOCTL_NODE_INFO, buf, (uint)buf.Length, buf, (uint)buf.Length, out ret, IntPtr.Zero))
+                    if (!DeviceIoControl(h, IOCTL_NODE_INFO, buf, (uint)buf.Length, buf, (uint)buf.Length, out ret, IntPtr.Zero) || ret < 7)
+                    {
+                        res.FailedHubs.Add(hub);
                         continue;
+                    }
                     int ports = buf[6];               // bNumberOfPorts, fixed offset from USB_NODE_INFORMATION
                     for (int port = 1; port <= ports; port++)
                     {
-                        var b = new byte[4096];
-                        BitConverter.GetBytes((uint)port).CopyTo(b, 0);
-                        if (!DeviceIoControl(h, IOCTL_CONN_EX, b, (uint)b.Length, b, (uint)b.Length, out ret, IntPtr.Zero))
+                        Array.Clear(buf, 0, 36);
+                        BitConverter.GetBytes((uint)port).CopyTo(buf, 0);
+                        if (!DeviceIoControl(h, IOCTL_CONN_EX, buf, (uint)buf.Length, buf, (uint)buf.Length, out ret, IntPtr.Zero) || ret < 35)
                             continue;
                         // struct is #pragma pack(1): DeviceAddress@25, NumberOfOpenPipes@27, ConnectionStatus@31
-                        if (BitConverter.ToInt32(b, 31) != 1) continue;  // 1 = DeviceConnected
-                        if (BitConverter.ToUInt16(b, 12) == 0) continue; // no VID = empty port
+                        if (BitConverter.ToInt32(buf, 31) != 1) continue;  // 1 = DeviceConnected
+                        ushort vid = BitConverter.ToUInt16(buf, 12);
+                        if (vid == 0) continue;                            // no VID = empty port
 
                         var d = new UsbDevice();
                         d.HubPath = hub;
                         d.Port = port;
-                        d.Speed = b[23];
-                        // EX.Speed reports 2 for SuperSpeed devices; EX_V2 flags are authoritative.
-                        int super = SuperSpeedFlags(h, port);
-                        if (super == 2) d.Speed = 4;
-                        else if (super == 1) d.Speed = 3;
-                        d.IsHub = b[24] != 0;
-                        d.Vid = BitConverter.ToUInt16(b, 12);
-                        d.Pid = BitConverter.ToUInt16(b, 14);
-                        d.BcdUsb = BitConverter.ToUInt16(b, 6);
-                        d.DeviceClass = b[8];
-                        byte iProduct = b[19];
-                        byte iSerial = b[20];
-                        if (iProduct != 0) d.Product = StringDescriptor(h, port, iProduct);
-                        if (iSerial != 0) d.Serial = StringDescriptor(h, port, iSerial);
-                        result.Add(d);
+                        d.Speed = buf[23];
+                        d.IsHub = buf[24] != 0;
+                        d.Vid = vid;
+                        d.Pid = BitConverter.ToUInt16(buf, 14);
+                        d.BcdUsb = BitConverter.ToUInt16(buf, 6);
+                        d.DeviceClass = buf[8];
+
+                        if (!d.IsHub && d.DeviceClass != 9)
+                        {
+                            bool ssCapable, sspCapable;
+                            int super = SuperSpeedFlags(h, port, v2Buf, out ssCapable, out sspCapable);
+                            d.IsSuperSpeedCapable = ssCapable;
+                            d.IsSuperSpeedPlusCapable = sspCapable;
+                            if (super == 2) d.Speed = 4;
+                            else if (super == 1) d.Speed = 3;
+
+                            byte iProduct = buf[19];
+                            byte iSerial = buf[20];
+                            if (iProduct != 0 || iSerial != 0)
+                            {
+                                ushort devAddr = BitConverter.ToUInt16(buf, 25);
+                                string cKey = hub + "|" + port + "|" + d.Vid + "|" + d.Pid + "|" + devAddr;
+                                seenCacheKeys.Add(cKey);
+                                CachedStrings cached = null;
+                                lock (_cacheLock) _stringCache.TryGetValue(cKey, out cached);
+                                if (cached != null)
+                                {
+                                    d.Product = cached.Product;
+                                    d.Serial = cached.Serial;
+                                }
+                                else
+                                {
+                                    ushort langId = QueryLangId(h, port, descReq, descOut);
+                                    if (iProduct != 0) d.Product = StringDescriptor(h, port, iProduct, langId, descReq, descOut);
+                                    if (iSerial != 0) d.Serial = StringDescriptor(h, port, iSerial, langId, descReq, descOut);
+                                    if ((iProduct == 0 || d.Product != null) && (iSerial == 0 || d.Serial != null))
+                                    {
+                                        var cs = new CachedStrings();
+                                        cs.Product = d.Product;
+                                        cs.Serial = d.Serial;
+                                        lock (_cacheLock) _stringCache[cKey] = cs;
+                                    }
+                                }
+                            }
+                        }
+                        res.Devices.Add(d);
                     }
                 }
-                catch (Exception ex) { Log.Write("scan: " + ex.Message); }
+                catch (Exception ex)
+                {
+                    res.FailedHubs.Add(hub);
+                    Log.Write("scan: " + ex.Message);
+                }
                 finally { CloseHandle(h); }
             }
-            return result;
+
+            if (!res.HubEnumFailed && res.FailedHubs.Count == 0)
+            {
+                lock (_cacheLock)
+                {
+                    var stale = new List<string>();
+                    foreach (string k in _stringCache.Keys)
+                        if (!seenCacheKeys.Contains(k)) stale.Add(k);
+                    foreach (string k in stale) _stringCache.Remove(k);
+                }
+            }
+            return res;
         }
 
-        static List<string> HubPaths()
+        static List<string> HubPaths(out bool failed)
         {
             var list = new List<string>();
-            uint size;
+            failed = false;
             Guid g = GUID_USB_HUB;
-            if (CM_Get_Device_Interface_List_SizeW(out size, ref g, null, 0) != 0) return list;
-            // Raw buffer: StringBuilder marshaling stops at the first NUL, which
-            // hides every hub after the first on machines with two controllers.
-            IntPtr buf = Marshal.AllocHGlobal((int)size * 2);
-            try
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if (CM_Get_Device_Interface_ListW(ref g, null, buf, size, 0) != 0) return list;
-                foreach (string s in Marshal.PtrToStringUni(buf, (int)size).Split('\0'))
-                    if (s.Length > 0) list.Add(s);
+                uint size;
+                int cr = CM_Get_Device_Interface_List_SizeW(out size, ref g, null, 0);
+                if (cr != 0 || size == 0) { failed = true; return list; }
+                // Raw buffer: StringBuilder marshaling stops at the first NUL, which
+                // hides every hub after the first on machines with two controllers.
+                IntPtr buf = Marshal.AllocHGlobal((int)size * 2);
+                try
+                {
+                    cr = CM_Get_Device_Interface_ListW(ref g, null, buf, size, 0);
+                    if (cr == CR_BUFFER_SMALL) continue;
+                    if (cr != 0) { failed = true; return list; }
+                    string raw = Marshal.PtrToStringUni(buf, (int)size);
+                    int idx = 0;
+                    while (idx < raw.Length)
+                    {
+                        int end = raw.IndexOf('\0', idx);
+                        if (end < 0) end = raw.Length;
+                        if (end == idx) break;   // terminating double-NUL
+                        list.Add(raw.Substring(idx, end - idx));
+                        idx = end + 1;
+                    }
+                    return list;
+                }
+                finally { Marshal.FreeHGlobal(buf); }
             }
-            finally { Marshal.FreeHGlobal(buf); }
+            failed = true;
             return list;
         }
 
         // 0 = not SuperSpeed, 1 = SuperSpeed (5 Gbps), 2 = SuperSpeedPlus (10 Gbps or higher).
-        // The negotiated protocol mask is authoritative; the Flags field sets extra bits on some stacks.
-        static int SuperSpeedFlags(IntPtr hub, int port)
+        // USB_NODE_CONNECTION_INFORMATION_EX_V2:
+        //   0: ConnectionIndex, 4: Length (16), 8: SupportedUsbProtocols (input mask 0x07),
+        //   12: Flags (bit 0 = OperatingAtSS, bit 1 = SSCapable, bit 2 = OperatingAtSS+, bit 3 = SS+Capable).
+        static int SuperSpeedFlags(IntPtr hub, int port, byte[] buf, out bool ssCapable, out bool sspCapable)
         {
-            var buf = new byte[16];
+            ssCapable = false;
+            sspCapable = false;
+            Array.Clear(buf, 0, 16);
             BitConverter.GetBytes((uint)port).CopyTo(buf, 0);
             BitConverter.GetBytes((uint)16).CopyTo(buf, 4);              // Length = sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2)
-            BitConverter.GetBytes(0xFFFFFFFFu).CopyTo(buf, 8);           // SupportedUsbProtocols: ask for all
+            BitConverter.GetBytes(0x07u).CopyTo(buf, 8);                 // SupportedUsbProtocols: Usb110 | Usb200 | Usb300 (ReservedMBZ = 0)
             uint ret;
-            if (!DeviceIoControl(hub, IOCTL_CONN_EX_V2, buf, 16, buf, 16, out ret, IntPtr.Zero)) return 0;
-            uint protocols = BitConverter.ToUInt32(buf, 8);
-            if ((protocols & 0x8) != 0) return 2;   // Usb311: Gen 2 (10 Gbps)
-            if ((protocols & 0x4) != 0) return 1;   // Usb300: Gen 1 (5 Gbps)
-            if ((BitConverter.ToUInt32(buf, 12) & 0x1) != 0) return 1;  // operating at SuperSpeed
+            if (!DeviceIoControl(hub, IOCTL_CONN_EX_V2, buf, 16, buf, 16, out ret, IntPtr.Zero) || ret < 16)
+                return 0;
+            uint flags = BitConverter.ToUInt32(buf, 12);
+            ssCapable = (flags & 0x2u) != 0;
+            sspCapable = (flags & 0x8u) != 0;
+            if ((flags & 0x4u) != 0) return 2;   // DeviceIsOperatingAtSuperSpeedPlusOrHigher (10 Gbps+)
+            if ((flags & 0x1u) != 0) return 1;   // DeviceIsOperatingAtSuperSpeedOrHigher (5 Gbps)
             return 0;
         }
 
-        static string StringDescriptor(IntPtr hub, int port, byte index)        {
+        static ushort QueryLangId(IntPtr hub, int port, byte[] req, byte[] outp)
+        {
             const int header = 12, max = 255;
-            var req = new byte[header + max];
+            Array.Clear(req, 0, req.Length);
             BitConverter.GetBytes((uint)port).CopyTo(req, 0);
-            req[4] = 0x80;                                  // bmRequestType: device-to-host
-            req[5] = 0x06;                                  // bRequest: GET_DESCRIPTOR
-            BitConverter.GetBytes((ushort)((3 << 8) | index)).CopyTo(req, 6);   // wValue: string, index
-            BitConverter.GetBytes((ushort)0x0409).CopyTo(req, 8);               // wIndex: en-US
+            req[4] = 0x80;
+            req[5] = 0x06;
+            BitConverter.GetBytes((ushort)(3 << 8)).CopyTo(req, 6);      // string descriptor 0 = supported LANGIDs
+            BitConverter.GetBytes((ushort)0).CopyTo(req, 8);
             BitConverter.GetBytes((ushort)max).CopyTo(req, 10);
-            var outp = new byte[header + max];
+            uint ret;
+            if (!DeviceIoControl(hub, IOCTL_DESCRIPTOR, req, (uint)req.Length, outp, (uint)outp.Length, out ret, IntPtr.Zero))
+                return 0x0409;
+            if (ret < header + 4) return 0x0409;
+            int len = Math.Min(outp[header], (int)ret - header);
+            if (len < 4 || outp[header + 1] != 3) return 0x0409;
+            return BitConverter.ToUInt16(outp, header + 2);
+        }
+
+        static string StringDescriptor(IntPtr hub, int port, byte index, ushort langId, byte[] req, byte[] outp)
+        {
+            const int header = 12, max = 255;
+            Array.Clear(req, 0, req.Length);
+            BitConverter.GetBytes((uint)port).CopyTo(req, 0);
+            req[4] = 0x80;                                               // bmRequestType: device-to-host
+            req[5] = 0x06;                                               // bRequest: GET_DESCRIPTOR
+            BitConverter.GetBytes((ushort)((3 << 8) | index)).CopyTo(req, 6);
+            BitConverter.GetBytes(langId).CopyTo(req, 8);
+            BitConverter.GetBytes((ushort)max).CopyTo(req, 10);
             uint ret;
             if (!DeviceIoControl(hub, IOCTL_DESCRIPTOR, req, (uint)req.Length, outp, (uint)outp.Length, out ret, IntPtr.Zero))
                 return null;
-            int len = outp[header];
-            if (len < 2 || len > max) return null;
-            string s = Encoding.Unicode.GetString(outp, header + 2, len - 2).TrimEnd('\0').Trim();
+            if (ret < header + 2) return null;
+            int len = Math.Min(outp[header], (int)ret - header);
+            if (len < 2 || outp[header + 1] != 3) return null;
+            int charBytes = (len - 2) & ~1;
+            if (charBytes <= 0) return null;
+            string s = Sanitize(Encoding.Unicode.GetString(outp, header + 2, charBytes));
             return s.Length == 0 ? null : s;
+        }
+
+        public static string Sanitize(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\0') break;
+                if (c == '\t' || c == '\r' || c == '\n') sb.Append(' ');
+                else if (!char.IsControl(c)) sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
+
+        public static PortIdentity VerifyDeviceAtPort(string hub, int port, ushort expectedVid, ushort expectedPid, string expectedSerial)
+        {
+            if (string.IsNullOrEmpty(hub) || string.IsNullOrEmpty(expectedSerial)) return PortIdentity.Unavailable;
+            IntPtr h = CreateFileW(hub, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (h == new IntPtr(-1)) return PortIdentity.Unavailable;
+            try
+            {
+                var buf = new byte[4096];
+                BitConverter.GetBytes((uint)port).CopyTo(buf, 0);
+                uint ret;
+                if (!DeviceIoControl(h, IOCTL_CONN_EX, buf, (uint)buf.Length, buf, (uint)buf.Length, out ret, IntPtr.Zero) || ret < 35)
+                    return PortIdentity.Unavailable;
+                if (BitConverter.ToInt32(buf, 31) != 1) return PortIdentity.Unavailable;
+                ushort vid = BitConverter.ToUInt16(buf, 12), pid = BitConverter.ToUInt16(buf, 14);
+                if (vid == 0 && pid == 0) return PortIdentity.Unavailable;
+                if (vid != expectedVid || pid != expectedPid) return PortIdentity.Mismatch;
+                byte iSerial = buf[20];
+                if (iSerial == 0) return PortIdentity.Unavailable;
+                var req = new byte[12 + 255];
+                var outp = new byte[12 + 255];
+                ushort langId = QueryLangId(h, port, req, outp);
+                string serial = StringDescriptor(h, port, iSerial, langId, req, outp);
+                if (string.IsNullOrEmpty(serial)) return PortIdentity.Unavailable;
+                return string.Equals(serial, expectedSerial, StringComparison.OrdinalIgnoreCase)
+                    ? PortIdentity.Match : PortIdentity.Mismatch;
+            }
+            catch { return PortIdentity.Unavailable; }
+            finally { CloseHandle(h); }
         }
     }
 
     // ------------------------------------------------------------------
     // Force a re-enumeration. Windows requires administrator rights for
-    // both the hub port power-cycle and the disable/enable fallback.
+    // both the hub port power-cycle and the non-persistent restart fallback.
     // ------------------------------------------------------------------
     static class DeviceControl
     {
         const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
         const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, OPEN_EXISTING = 3;
         const uint IOCTL_HUB_CYCLE_PORT = 0x00220444;
+        const uint IOCTL_CONN_DRIVERKEY = 0x00220420;
         const uint DIGCF_PRESENT = 0x2, DIGCF_ALLCLASSES = 0x4;
-        const uint DIF_PROPERTYCHANGE = 0x12, DICS_ENABLE = 1, DICS_DISABLE = 2, DICS_FLAG_GLOBAL = 1;
+        const uint DIF_PROPERTYCHANGE = 0x12, DICS_PROPCHANGE = 3, DICS_FLAG_CONFIGSPECIFIC = 2;
+        const uint SPDRP_DRIVER = 9;
+        const uint DI_NEEDREBOOT = 0x00000100, DI_NEEDRESTART = 0x00000080;
+        const int CR_SUCCESS = 0, CR_REMOVE_VETOED = 23;
+        const uint CM_REMOVE_UI_NOT_OK = 0x00000001;
+        const uint CM_SETUP_DEVNODE_READY = 0x00000000;
 
         [StructLayout(LayoutKind.Sequential)]
         struct SP_CLASSINSTALL_HEADER { public uint Size; public uint Function; }
@@ -253,6 +453,21 @@ namespace UsbSpeedWatch
             public uint DevInst;
             public IntPtr Reserved;
         }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct SP_DEVINSTALL_PARAMS
+        {
+            public uint cbSize;
+            public uint Flags;
+            public uint FlagsEx;
+            public IntPtr hwndParent;
+            public IntPtr InstallMsgHandler;
+            public IntPtr InstallMsgHandlerContext;
+            public IntPtr FileQueue;
+            public IntPtr ClassInstallReserved;
+            public uint Reserved;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string DriverPath;
+        }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
@@ -265,22 +480,139 @@ namespace UsbSpeedWatch
         [DllImport("setupapi.dll", SetLastError = true)]
         static extern bool SetupDiEnumDeviceInfo(IntPtr set, uint index, ref SP_DEVINFO_DATA data);
         [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool SetupDiGetDeviceInstanceIdW(IntPtr set, ref SP_DEVINFO_DATA data, StringBuilder id, int size, out int required);
+        static extern bool SetupDiGetDeviceRegistryPropertyW(IntPtr set, ref SP_DEVINFO_DATA data, uint prop, out uint regType, byte[] buf, uint size, out uint required);
         [DllImport("setupapi.dll", SetLastError = true)]
         static extern bool SetupDiSetClassInstallParamsW(IntPtr set, ref SP_DEVINFO_DATA data, ref SP_PROPCHANGE_PARAMS p, int size);
         [DllImport("setupapi.dll", SetLastError = true)]
         static extern bool SetupDiCallClassInstaller(uint function, IntPtr set, ref SP_DEVINFO_DATA data);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetupDiGetDeviceInstallParamsW(IntPtr set, ref SP_DEVINFO_DATA data, ref SP_DEVINSTALL_PARAMS p);
         [DllImport("setupapi.dll", SetLastError = true)]
         static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        static extern int CM_Query_And_Remove_SubTreeW(uint dnAncestor, out int vetoType, StringBuilder vetoName, uint nameLength, uint flags);
+        [DllImport("cfgmgr32.dll")]
+        static extern int CM_Get_Parent(out uint dnParent, uint dnDevInst, uint flags);
+        [DllImport("cfgmgr32.dll")]
+        static extern int CM_Reenumerate_DevNode(uint dnDevInst, uint flags);
+        [DllImport("cfgmgr32.dll")]
+        static extern int CM_Setup_DevNode(uint dnDevInst, uint flags);
 
         public static bool Reconnect(UsbDevice d, out string error)
         {
             error = null;
-            int code;
-            if (CyclePort(d.HubPath, d.Port, out code)) return true;
-            string status;
-            if (Restart(d, out status)) return true;
-            error = "Could not reconnect " + d.Name + ". " + status + " (port cycle error " + code + ")";
+            string driverKey = GetDriverKeyName(d.HubPath, d.Port);
+            if (string.IsNullOrEmpty(driverKey))
+            {
+                error = "Could not identify " + d.Name + " on its USB port.";
+                return false;
+            }
+
+            IntPtr set = SetupDiGetClassDevsW(IntPtr.Zero, "USB", IntPtr.Zero, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+            if (set == new IntPtr(-1))
+            {
+                error = "Could not enumerate USB devices (error " + Marshal.GetLastWin32Error() + ").";
+                return false;
+            }
+            try
+            {
+                SP_DEVINFO_DATA data;
+                if (!FindByDriverKey(set, driverKey, out data))
+                {
+                    error = "Could not match " + d.Name + " in Device Manager.";
+                    return false;
+                }
+
+                uint parentDevInst = 0;
+                CM_Get_Parent(out parentDevInst, data.DevInst, 0);
+                int vetoType;
+                var vetoName = new StringBuilder(260);
+                if (UsbScanner.VerifyDeviceAtPort(d.HubPath, d.Port, d.Vid, d.Pid, d.Serial) != PortIdentity.Match)
+                {
+                    error = d.Name + " is no longer at its USB port; skipped reconnect.";
+                    return false;
+                }
+
+                // Flush caches and refuse if any file is open or this is a system/boot volume.
+                int cr = CM_Query_And_Remove_SubTreeW(data.DevInst, out vetoType, vetoName, (uint)vetoName.Capacity, CM_REMOVE_UI_NOT_OK);
+                if (cr == CR_REMOVE_VETOED)
+                {
+                    error = d.Name + " is in use (open files or system volume; veto " + vetoType + "); skipped reconnect.";
+                    return false;
+                }
+                if (cr != CR_SUCCESS)
+                {
+                    error = "Could not safely prepare " + d.Name + " for reconnect (CM error " + cr + ").";
+                    return false;
+                }
+
+                // A prepared device may no longer expose its descriptors. Only a
+                // confirmed change of identity rules out cycling the port here.
+                bool replaced = UsbScanner.VerifyDeviceAtPort(d.HubPath, d.Port, d.Vid, d.Pid, d.Serial) == PortIdentity.Mismatch;
+                int code = 0;
+                if (!replaced && CyclePort(d.HubPath, d.Port, out code)) return true;
+
+                // Restore the original devnode if the cycle was skipped or failed.
+                int restoreCr = CM_Setup_DevNode(data.DevInst, CM_SETUP_DEVNODE_READY);
+                if (restoreCr != CR_SUCCESS && parentDevInst != 0)
+                    CM_Reenumerate_DevNode(parentDevInst, 0);
+
+                if (replaced)
+                {
+                    error = "A different device is now on the USB port; skipped reconnect for " + d.Name + ".";
+                    return false;
+                }
+
+                // Try a non-persistent single-step restart (DICS_PROPCHANGE).
+                string status;
+                if (RestartInPlace(set, ref data, out status)) return true;
+
+                // Ensure the drive is not left in Code 47 (prepared for safe removal).
+                CM_Setup_DevNode(data.DevInst, CM_SETUP_DEVNODE_READY);
+                error = "Could not reconnect " + d.Name + ". " + status + " (port cycle error " + code + ")";
+                return false;
+            }
+            finally { SetupDiDestroyDeviceInfoList(set); }
+        }
+
+        static string GetDriverKeyName(string hub, int port)
+        {
+            IntPtr h = CreateFileW(hub, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (h == new IntPtr(-1)) return null;
+            try
+            {
+                var buf = new byte[1024];
+                BitConverter.GetBytes((uint)port).CopyTo(buf, 0);
+                uint ret;
+                if (!DeviceIoControl(h, IOCTL_CONN_DRIVERKEY, buf, (uint)buf.Length, buf, (uint)buf.Length, out ret, IntPtr.Zero) || ret <= 8)
+                    return null;
+                int bytes = ((int)Math.Min(ret, (uint)buf.Length) - 8) & ~1;
+                if (bytes <= 0) return null;
+                string s = Encoding.Unicode.GetString(buf, 8, bytes);
+                int nul = s.IndexOf('\0');
+                return (nul >= 0 ? s.Substring(0, nul) : s).Trim();
+            }
+            finally { CloseHandle(h); }
+        }
+
+        static bool FindByDriverKey(IntPtr set, string driverKey, out SP_DEVINFO_DATA found)
+        {
+            found = new SP_DEVINFO_DATA();
+            found.Size = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+            var propBuf = new byte[1024];
+            for (uint i = 0; SetupDiEnumDeviceInfo(set, i, ref found); i++)
+            {
+                uint regType, req;
+                if (!SetupDiGetDeviceRegistryPropertyW(set, ref found, SPDRP_DRIVER, out regType, propBuf, (uint)propBuf.Length, out req))
+                    continue;
+                int len = ((int)Math.Min(req, (uint)propBuf.Length)) & ~1;
+                if (len <= 0) continue;
+                string s = Encoding.Unicode.GetString(propBuf, 0, len);
+                int nul = s.IndexOf('\0');
+                if (nul >= 0) s = s.Substring(0, nul);
+                if (string.Equals(s, driverKey, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
             return false;
         }
 
@@ -303,76 +635,32 @@ namespace UsbSpeedWatch
             finally { CloseHandle(h); }
         }
 
-        // Same as Device Manager's Disable / Enable: unloads the device and
-        // lets PnP enumerate it again, which renegotiates the link.
-        static bool Restart(UsbDevice d, out string error)
+        static bool RestartInPlace(IntPtr set, ref SP_DEVINFO_DATA data, out string error)
         {
             error = null;
-            string instance = InstanceId(d);
-            if (instance == null) { error = "The device instance was not found in the registry."; return false; }
-            int code;
-            if (!PropertyChange(instance, DICS_DISABLE, out code)) { error = "Disable failed (error " + code + ")."; return false; }
-            Thread.Sleep(1200);
-            for (int i = 0; i < 4; i++)
+            var pp = new SP_PROPCHANGE_PARAMS();
+            pp.Header.Size = 8;   // sizeof(SP_CLASSINSTALL_HEADER), not the whole struct
+            pp.Header.Function = DIF_PROPERTYCHANGE;
+            pp.StateChange = DICS_PROPCHANGE;
+            pp.Scope = DICS_FLAG_CONFIGSPECIFIC;
+            if (!SetupDiSetClassInstallParamsW(set, ref data, ref pp, Marshal.SizeOf(typeof(SP_PROPCHANGE_PARAMS))))
             {
-                if (PropertyChange(instance, DICS_ENABLE, out code)) return true;
-                Thread.Sleep(600);
-            }
-            error = "Re-enable failed (error " + code + "); replug the drive.";
-            return false;
-        }
-
-        static string InstanceId(UsbDevice d)
-        {
-            try
-            {
-                string vp = string.Format("VID_{0:X4}&PID_{1:X4}", d.Vid, d.Pid);
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB\" + vp))
-                {
-                    if (k == null) return null;
-                    string[] names = k.GetSubKeyNames();
-                    if (names.Length == 0) return null;
-                    string match = null;
-                    foreach (string n in names)
-                        if (!string.IsNullOrEmpty(d.Serial) && string.Equals(n, d.Serial, StringComparison.OrdinalIgnoreCase)) { match = n; break; }
-                    if (match == null && names.Length == 1) match = names[0];
-                    if (match == null && !string.IsNullOrEmpty(d.Serial))
-                        foreach (string n in names)
-                            if (n.StartsWith(d.Serial, StringComparison.OrdinalIgnoreCase)) { match = n; break; }
-                    if (match == null) return null;
-                    return "USB\\" + vp + "\\" + match;
-                }
-            }
-            catch (Exception ex) { Log.Write("instance: " + ex.Message); return null; }
-        }
-
-        static bool PropertyChange(string instance, uint state, out int error)
-        {
-            error = 0;
-            IntPtr set = SetupDiGetClassDevsW(IntPtr.Zero, "USB", IntPtr.Zero, DIGCF_PRESENT | DIGCF_ALLCLASSES);
-            if (set == new IntPtr(-1)) { error = Marshal.GetLastWin32Error(); return false; }
-            try
-            {
-                var data = new SP_DEVINFO_DATA();
-                data.Size = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
-                for (uint i = 0; SetupDiEnumDeviceInfo(set, i, ref data); i++)
-                {
-                    var sb = new StringBuilder(512);
-                    int need;
-                    if (!SetupDiGetDeviceInstanceIdW(set, ref data, sb, 512, out need)) continue;
-                    if (!string.Equals(sb.ToString(), instance, StringComparison.OrdinalIgnoreCase)) continue;
-                    var pp = new SP_PROPCHANGE_PARAMS();
-                    pp.Header.Size = 8;   // sizeof(SP_CLASSINSTALL_HEADER), not the whole struct
-                    pp.Header.Function = DIF_PROPERTYCHANGE;
-                    pp.StateChange = state;
-                    pp.Scope = DICS_FLAG_GLOBAL;
-                    if (!SetupDiSetClassInstallParamsW(set, ref data, ref pp, Marshal.SizeOf(typeof(SP_PROPCHANGE_PARAMS)))) { error = Marshal.GetLastWin32Error(); return false; }
-                    if (!SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, ref data)) { error = Marshal.GetLastWin32Error(); return false; }
-                    return true;
-                }
+                error = "Restart setup failed (error " + Marshal.GetLastWin32Error() + ").";
                 return false;
             }
-            finally { SetupDiDestroyDeviceInfoList(set); }
+            if (!SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, ref data))
+            {
+                error = "Restart failed (error " + Marshal.GetLastWin32Error() + ").";
+                return false;
+            }
+            var dip = new SP_DEVINSTALL_PARAMS();
+            dip.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINSTALL_PARAMS));
+            if (SetupDiGetDeviceInstallParamsW(set, ref data, ref dip) && ((dip.Flags & (DI_NEEDREBOOT | DI_NEEDRESTART)) != 0))
+            {
+                error = "Windows requires a reboot to restart this device.";
+                return false;
+            }
+            return true;
         }
     }
 
@@ -385,9 +673,19 @@ namespace UsbSpeedWatch
         readonly Dictionary<string, bool> _storageByVidPid = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, string> _nameBySerial = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        public static RegistryInfo Load()
+        public static RegistryInfo Load(List<UsbDevice> devices)
         {
             var info = new RegistryInfo();
+            var wantedVp = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var wantedSerials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (UsbDevice d in devices)
+            {
+                if (d.IsHub || d.DeviceClass == 9) continue;
+                wantedVp.Add(string.Format("VID_{0:X4}&PID_{1:X4}", d.Vid, d.Pid));
+                if (d.HasSerial) wantedSerials.Add(d.Serial);
+            }
+            if (wantedVp.Count == 0) return info;
+
             try
             {
                 using (RegistryKey usb = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB"))
@@ -395,6 +693,9 @@ namespace UsbSpeedWatch
                     if (usb != null)
                         foreach (string vp in usb.GetSubKeyNames())
                         {
+                            int mi = vp.IndexOf("&MI_", StringComparison.OrdinalIgnoreCase);
+                            string baseVp = mi > 0 ? vp.Substring(0, mi) : vp;
+                            if (!wantedVp.Contains(baseVp)) continue;
                             using (RegistryKey vpKey = usb.OpenSubKey(vp))
                             {
                                 if (vpKey == null) continue;
@@ -404,41 +705,45 @@ namespace UsbSpeedWatch
                                     {
                                         if (ik == null) continue;
                                         string svc = ik.GetValue("Service") as string;
-                                        if (svc == "USBSTOR" || svc == "UASPStor")
+                                        if (string.Equals(svc, "USBSTOR", StringComparison.OrdinalIgnoreCase) ||
+                                            string.Equals(svc, "UASPStor", StringComparison.OrdinalIgnoreCase))
                                         {
-                                            int mi = vp.IndexOf("&MI_", StringComparison.OrdinalIgnoreCase);
-                                            info._storageByVidPid[mi > 0 ? vp.Substring(0, mi) : vp] = true;
+                                            info._storageByVidPid[baseVp] = true;
                                         }
                                         string desc = Clean(ik.GetValue("DeviceDesc") as string);
-                                        if (!string.IsNullOrEmpty(desc) && !info._descByVidPid.ContainsKey(vp))
-                                            info._descByVidPid[vp] = desc;
+                                        if (!string.IsNullOrEmpty(desc) && !info._descByVidPid.ContainsKey(baseVp))
+                                            info._descByVidPid[baseVp] = desc;
                                     }
                                 }
                             }
                         }
                 }
-                using (RegistryKey stor = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USBSTOR"))
+                if (wantedSerials.Count > 0)
                 {
-                    if (stor != null)
-                        foreach (string model in stor.GetSubKeyNames())
-                        {
-                            using (RegistryKey mKey = stor.OpenSubKey(model))
+                    using (RegistryKey stor = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USBSTOR"))
+                    {
+                        if (stor != null)
+                            foreach (string model in stor.GetSubKeyNames())
                             {
-                                if (mKey == null) continue;
-                                foreach (string inst in mKey.GetSubKeyNames())
+                                using (RegistryKey mKey = stor.OpenSubKey(model))
                                 {
-                                    using (RegistryKey ik = mKey.OpenSubKey(inst))
+                                    if (mKey == null) continue;
+                                    foreach (string inst in mKey.GetSubKeyNames())
                                     {
-                                        if (ik == null) continue;
-                                        string friendly = Clean(ik.GetValue("FriendlyName") as string);
-                                        if (string.IsNullOrEmpty(friendly)) continue;
                                         int amp = inst.LastIndexOf('&');
                                         string serial = amp > 0 ? inst.Substring(0, amp) : inst;
-                                        info._nameBySerial[serial] = friendly;
+                                        if (!wantedSerials.Contains(serial)) continue;
+                                        using (RegistryKey ik = mKey.OpenSubKey(inst))
+                                        {
+                                            if (ik == null) continue;
+                                            string friendly = Clean(ik.GetValue("FriendlyName") as string);
+                                            if (!string.IsNullOrEmpty(friendly))
+                                                info._nameBySerial[serial] = friendly;
+                                        }
                                     }
                                 }
                             }
-                        }
+                    }
                 }
             }
             catch (Exception ex) { Log.Write("registry: " + ex.Message); }
@@ -449,7 +754,7 @@ namespace UsbSpeedWatch
         {
             if (s == null) return null;
             int semi = s.LastIndexOf(';');
-            return semi >= 0 ? s.Substring(semi + 1) : s;
+            return UsbScanner.Sanitize(semi >= 0 ? s.Substring(semi + 1) : s);
         }
 
         public void Enrich(UsbDevice d)
@@ -460,11 +765,11 @@ namespace UsbSpeedWatch
             if (d.DeviceClass == 8) d.IsStorage = true;       // device-level mass storage class
 
             string name = null;
-            if (!string.IsNullOrEmpty(d.Serial)) _nameBySerial.TryGetValue(d.Serial, out name);
+            if (d.HasSerial) _nameBySerial.TryGetValue(d.Serial, out name);
             if (string.IsNullOrEmpty(name)) name = d.Product;
             if (string.IsNullOrEmpty(name)) _descByVidPid.TryGetValue(vp, out name);
             if (string.IsNullOrEmpty(name)) name = string.Format("USB device {0:X4}:{1:X4}", d.Vid, d.Pid);
-            d.Name = name;
+            d.Name = UsbScanner.Sanitize(name);
         }
     }
 
@@ -483,6 +788,15 @@ namespace UsbSpeedWatch
         static string FilePath { get { return Path.Combine(Dir, "devices.txt"); } }
         public static string DumpPath { get { return Path.Combine(Dir, "last-scan.txt"); } }
 
+        public static void AtomicWrite(string path, string content)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string tmp = path + ".tmp";
+            File.WriteAllText(tmp, content, Encoding.UTF8);
+            if (File.Exists(path)) File.Replace(tmp, path, null);
+            else File.Move(tmp, path);
+        }
+
         public static History Load()
         {
             var h = new History();
@@ -494,7 +808,7 @@ namespace UsbSpeedWatch
                     string[] p = line.Split('\t');
                     if (p.Length < 2) continue;
                     int mbps;
-                    if (!int.TryParse(p[1], out mbps)) continue;
+                    if (!int.TryParse(p[1], out mbps) || mbps <= 0) continue;
                     h._best[p[0]] = mbps;
                     if (p.Length > 2) h._names[p[0]] = p[2];
                 }
@@ -509,29 +823,29 @@ namespace UsbSpeedWatch
             return _best.TryGetValue(d.Key, out best) ? best : 0;
         }
 
-        public void Record(UsbDevice d)
+        public bool Record(UsbDevice d, bool saveNow)
         {
             int best;
             _best.TryGetValue(d.Key, out best);
-            if (d.Mbps <= best) return;
+            if (d.Mbps <= best) return false;
             _best[d.Key] = d.Mbps;
-            _names[d.Key] = d.Name;
-            Save();
+            _names[d.Key] = UsbScanner.Sanitize(d.Name);
+            if (saveNow) Save();
+            return true;
         }
 
-        void Save()
+        public void Save()
         {
             try
             {
-                Directory.CreateDirectory(Dir);
                 var sb = new StringBuilder();
                 foreach (var kv in _best)
                 {
                     string name;
                     _names.TryGetValue(kv.Key, out name);
-                    sb.Append(kv.Key).Append('\t').Append(kv.Value).Append('\t').Append(name).Append("\r\n");
+                    sb.Append(UsbScanner.Sanitize(kv.Key)).Append('\t').Append(kv.Value).Append('\t').Append(UsbScanner.Sanitize(name)).Append("\r\n");
                 }
-                File.WriteAllText(FilePath, sb.ToString(), Encoding.UTF8);
+                AtomicWrite(FilePath, sb.ToString());
             }
             catch (Exception ex) { Log.Write("history save: " + ex.Message); }
         }
@@ -540,18 +854,18 @@ namespace UsbSpeedWatch
         {
             try
             {
-                Directory.CreateDirectory(Dir);
                 var sb = new StringBuilder();
                 sb.AppendLine("UsbSpeedWatch scan " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 foreach (UsbDevice d in devices)
                 {
                     int sev = 0;
-                    string verdict = d.IsStorage ? SpeedText.Verdict(d, Best(d), out sev) : "not storage";
+                    int best = Best(d);
+                    string verdict = d.IsStorage ? SpeedText.Verdict(d, best, out sev) : "not storage";
                     sb.AppendFormat("{0} | {1} | {2} | port {3} of {4} | best {5} | {6}\r\n",
                         d.Name, SpeedText.Speed(d.Mbps), SpeedText.Link(d.Speed), d.Port, d.HubPath,
-                        SpeedText.Speed(Best(d)), verdict);
+                        best > 0 ? SpeedText.Speed(best) : "-", verdict);
                 }
-                File.WriteAllText(DumpPath, sb.ToString(), Encoding.UTF8);
+                AtomicWrite(DumpPath, sb.ToString());
             }
             catch (Exception ex) { Log.Write("dump: " + ex.Message); }
         }
@@ -569,6 +883,11 @@ namespace UsbSpeedWatch
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UsbSpeedWatch", "targets.txt"); }
         }
 
+        static bool IsValidTarget(int mbps)
+        {
+            return mbps == 480 || mbps == 5000 || mbps == 10000;
+        }
+
         public static Targets Load()
         {
             var t = new Targets();
@@ -579,7 +898,8 @@ namespace UsbSpeedWatch
                 {
                     string[] p = line.Split('\t');
                     int mbps;
-                    if (p.Length >= 2 && int.TryParse(p[1], out mbps) && mbps > 0) t._target[p[0]] = mbps;
+                    if (p.Length >= 2 && int.TryParse(p[1], out mbps) && IsValidTarget(mbps))
+                        t._target[p[0]] = mbps;
                 }
             }
             catch (Exception ex) { Log.Write("targets load: " + ex.Message); }
@@ -588,32 +908,46 @@ namespace UsbSpeedWatch
 
         public int Get(UsbDevice d)
         {
+            if (!d.HasSerial) return 0;
             int mbps;
             return _target.TryGetValue(d.Key, out mbps) ? mbps : 0;
         }
 
-        public void Set(UsbDevice d, int mbps)
+        public bool Set(UsbDevice d, int mbps)
         {
-            if (mbps > 0) _target[d.Key] = mbps;
-            else _target.Remove(d.Key);
-            Save();
+            if (mbps > 0 && !IsValidTarget(mbps)) return false;
+            string key = d.Key;
+            int prev;
+            bool hadPrev = _target.TryGetValue(key, out prev);
+            if (mbps > 0) _target[key] = mbps;
+            else _target.Remove(key);
+            if (!Save())
+            {
+                if (hadPrev) _target[key] = prev;
+                else _target.Remove(key);
+                return false;
+            }
+            return true;
         }
 
-        void Save()
+        bool Save()
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
                 var sb = new StringBuilder();
-                foreach (var kv in _target) sb.Append(kv.Key).Append('\t').Append(kv.Value).Append("\r\n");
-                File.WriteAllText(FilePath, sb.ToString(), Encoding.UTF8);
+                foreach (var kv in _target)
+                    sb.Append(UsbScanner.Sanitize(kv.Key)).Append('\t').Append(kv.Value).Append("\r\n");
+                History.AtomicWrite(FilePath, sb.ToString());
+                return true;
             }
-            catch (Exception ex) { Log.Write("targets save: " + ex.Message); }
+            catch (Exception ex) { Log.Write("targets save: " + ex.Message); return false; }
         }
     }
 
     static class Log
     {
+        static readonly object _lock = new object();
+
         static string PathName
         {
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UsbSpeedWatch", "error.log"); }
@@ -629,14 +963,17 @@ namespace UsbSpeedWatch
 
         public static void Write(string message)
         {
-            try
+            lock (_lock)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(PathName));
-                var fi = new FileInfo(PathName);
-                if (fi.Exists && fi.Length > 65536) fi.Delete();
-                File.AppendAllText(PathName, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + message + "\r\n");
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(PathName));
+                    var fi = new FileInfo(PathName);
+                    if (fi.Exists && fi.Length > 65536) fi.Delete();
+                    File.AppendAllText(PathName, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + message + "\r\n");
+                }
+                catch { }   // logging must never take the app down
             }
-            catch { }   // logging must never take the app down
         }
     }
 
@@ -685,8 +1022,10 @@ namespace UsbSpeedWatch
             _fTitle = fTitle;
             _fBody = fBody;
 
-            Size bodySize = TextRenderer.MeasureText(body, fBody, new Size(w - 40, 0), TextFormatFlags.WordBreak);
-            int h = 16 + 28 + 4 + bodySize.Height + 18;
+            Size titleSize = TextRenderer.MeasureText(title, fTitle, new Size(w - 30, 0), TextFormatFlags.SingleLine);
+            int titleH = Math.Max(28, titleSize.Height + 4);
+            Size bodySize = TextRenderer.MeasureText(body, fBody, new Size(w - 34, 0), TextFormatFlags.WordBreak);
+            int h = 14 + titleH + 6 + bodySize.Height + 18;
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -706,7 +1045,7 @@ namespace UsbSpeedWatch
             titleLabel.Font = fTitle;
             titleLabel.ForeColor = Color.White;
             titleLabel.BackColor = Color.Transparent;
-            titleLabel.SetBounds(20, 14, w - 30, 28);
+            titleLabel.SetBounds(20, 14, w - 30, titleH);
             Controls.Add(titleLabel);
 
             var bodyLabel = new Label();
@@ -714,7 +1053,7 @@ namespace UsbSpeedWatch
             bodyLabel.Font = fBody;
             bodyLabel.ForeColor = bodyColor;
             bodyLabel.BackColor = Color.Transparent;
-            bodyLabel.SetBounds(20, 46, w - 34, bodySize.Height + 6);
+            bodyLabel.SetBounds(20, 14 + titleH + 4, w - 34, bodySize.Height + 6);
             Controls.Add(bodyLabel);
 
             Click += delegate { Close(); };
@@ -726,6 +1065,12 @@ namespace UsbSpeedWatch
             _close.Interval = 9000;
             _close.Tick += delegate { _close.Stop(); Close(); };
             _close.Start();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_current == this) _current = null;
+            base.OnFormClosed(e);
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -760,18 +1105,20 @@ namespace UsbSpeedWatch
     {
         readonly ListView _list = new ListView();
         readonly Label _status = new Label();
+        readonly ContextMenuStrip _rowMenu = new ContextMenuStrip();
         readonly History _history;
         readonly Targets _targets;
         readonly Action<UsbDevice, int> _onTarget;
+        readonly Action _onRescan;
         readonly ListViewGroup _storageGroup = new ListViewGroup("USB storage");
         readonly ListViewGroup _otherGroup = new ListViewGroup("Other USB devices");
-        List<UsbDevice> _devices = new List<UsbDevice>();
 
-        public ViewerForm(History history, Targets targets, Action<UsbDevice, int> onTarget)
+        public ViewerForm(History history, Targets targets, Action<UsbDevice, int> onTarget, Action onRescan)
         {
             _history = history;
             _targets = targets;
             _onTarget = onTarget;
+            _onRescan = onRescan;
             Text = "USB Speed Watch";
             ClientSize = new Size(980, 320);
             StartPosition = FormStartPosition.CenterScreen;
@@ -797,8 +1144,9 @@ namespace UsbSpeedWatch
             var refresh = new Button();
             refresh.Text = "Rescan";
             refresh.SetBounds(8, 6, 90, 26);
-            refresh.Click += delegate { Reload(); };
-            _status.SetBounds(110, 12, 700, 20);
+            refresh.Click += delegate { if (_onRescan != null) _onRescan(); };
+            _status.SetBounds(110, 12, 860, 20);
+            _status.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _status.ForeColor = Color.DimGray;
             top.Controls.Add(refresh);
             top.Controls.Add(_status);
@@ -807,36 +1155,40 @@ namespace UsbSpeedWatch
             Controls.Add(top);
         }
 
-        public void Reload()
+        public void UpdateDevices(List<UsbDevice> devices)
         {
-            _devices = UsbScanner.Scan();
-            RegistryInfo info = RegistryInfo.Load();
-            foreach (UsbDevice d in _devices) info.Enrich(d);
-
-            _list.BeginUpdate();
-            _list.Items.Clear();
-            int storageCount = 0;
-            foreach (UsbDevice d in _devices)
+            try
             {
-                if (d.IsHub) continue;
-                int sev = 0;
-                string verdict = d.IsStorage ? SpeedText.Verdict(d, _history.Best(d), out sev) : "not storage (speed not judged)";
-                var item = new ListViewItem(d.Name);
-                item.Tag = d;
-                item.Group = d.IsStorage ? _storageGroup : _otherGroup;
-                if (d.IsStorage) storageCount++;
-                item.SubItems.Add(SpeedText.Speed(d.Mbps));
-                item.SubItems.Add(SpeedText.Link(d.Speed));
-                item.SubItems.Add(SpeedText.Speed(_history.Best(d)));
-                int target = _targets.Get(d);
-                item.SubItems.Add(target > 0 ? SpeedText.Speed(target) : "off");
-                item.SubItems.Add(verdict);
-                item.ForeColor = sev == 1 ? Color.FromArgb(190, 80, 0) : Color.Black;
-                _list.Items.Add(item);
+                _list.BeginUpdate();
+                int storageCount = 0;
+                try
+                {
+                    _list.Items.Clear();
+                    foreach (UsbDevice d in devices)
+                    {
+                        if (d.IsHub || d.DeviceClass == 9) continue;
+                        int sev = 0;
+                        string verdict = d.IsStorage ? SpeedText.Verdict(d, _history.Best(d), out sev) : "not storage (speed not judged)";
+                        var item = new ListViewItem(d.Name);
+                        item.Tag = d;
+                        item.Group = d.IsStorage ? _storageGroup : _otherGroup;
+                        if (d.IsStorage) storageCount++;
+                        item.SubItems.Add(SpeedText.Speed(d.Mbps));
+                        item.SubItems.Add(SpeedText.Link(d.Speed));
+                        int best = _history.Best(d);
+                        item.SubItems.Add(best > 0 ? SpeedText.Speed(best) : "-");
+                        int target = _targets.Get(d);
+                        item.SubItems.Add(target > 0 ? SpeedText.Speed(target) : "off");
+                        item.SubItems.Add(verdict);
+                        item.ForeColor = sev == 1 ? Color.FromArgb(190, 80, 0) : Color.Black;
+                        _list.Items.Add(item);
+                    }
+                }
+                finally { _list.EndUpdate(); }
+                _status.Text = storageCount + " storage, " + (_list.Items.Count - storageCount) + " other \u00b7 updated " +
+                               DateTime.Now.ToString("HH:mm:ss") + "  \u00b7  right-click a storage device to auto-reconnect";
             }
-            _list.EndUpdate();
-            _status.Text = storageCount + " storage, " + (_list.Items.Count - storageCount) + " other · updated " +
-                           DateTime.Now.ToString("HH:mm:ss") + "  ·  right-click a storage device to auto-reconnect";
+            catch (Exception ex) { Log.Write("viewer update: " + ex.Message); }
         }
 
         void ShowRowMenu(Point where)
@@ -847,8 +1199,17 @@ namespace UsbSpeedWatch
             UsbDevice d = item.Tag as UsbDevice;
             if (d == null || !d.IsStorage) return;
 
+            _rowMenu.Items.Clear();
+            if (!d.HasSerial)
+            {
+                var info = new ToolStripMenuItem("Auto-reconnect unavailable (no hardware serial)");
+                info.Enabled = false;
+                _rowMenu.Items.Add(info);
+                _rowMenu.Show(_list, where);
+                return;
+            }
+
             int current = _targets.Get(d);
-            var menu = new ContextMenuStrip();
             int[] speeds = { 480, 5000, 10000 };
             foreach (int mbps in speeds)
             {
@@ -856,20 +1217,28 @@ namespace UsbSpeedWatch
                 var mi = new ToolStripMenuItem("Reconnect until " + SpeedText.Speed(mbps), null,
                     delegate { if (d != null) _onTarget(d, target); });
                 mi.Checked = current == mbps;
-                menu.Items.Add(mi);
+                _rowMenu.Items.Add(mi);
             }
-            menu.Items.Add(new ToolStripSeparator());
+            _rowMenu.Items.Add(new ToolStripSeparator());
             var off = new ToolStripMenuItem("Stop reconnecting", null, delegate { if (d != null) _onTarget(d, 0); });
             off.Checked = current == 0;
-            menu.Items.Add(off);
-            menu.Show(_list, where);
+            _rowMenu.Items.Add(off);
+            _rowMenu.Show(_list, where);
         }
 
-        protected override void OnShown(EventArgs e) { base.OnShown(e); Reload(); }
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
             base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _rowMenu.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 
@@ -882,15 +1251,21 @@ namespace UsbSpeedWatch
         const string RunValue = "UsbSpeedWatch";
         const int MaxAttempts = 6;
 
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool DestroyIcon(IntPtr hIcon);
+
         class RetryState
         {
             public int Attempts;
-            public DateTime Last;
+            public double LastSeconds;
+            public bool InFlight;
             public bool Done;
         }
 
+        readonly Control _uiSync = new Control();
         readonly NotifyIcon _tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer _debounce = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer _removalDebounce = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer _followup = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer _verify = new System.Windows.Forms.Timer();
         readonly History _history = History.Load();
@@ -899,25 +1274,37 @@ namespace UsbSpeedWatch
         readonly ViewerForm _viewer;
 
         readonly Dictionary<string, UsbDevice> _last = new Dictionary<string, UsbDevice>(StringComparer.OrdinalIgnoreCase);
-        readonly Dictionary<string, DateTime> _firstSeen = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, double> _firstSeen = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, RetryState> _retry = new Dictionary<string, RetryState>(StringComparer.OrdinalIgnoreCase);
+        List<UsbDevice> _lastDevices = new List<UsbDevice>();
         int _followupsLeft;
         bool _startupDone;
+        bool _showViewerAfterStartup;
         bool _muted;
         bool _exiting;
+        bool _scanRunning;
+        bool _scanQueued;
+        bool _queuedNotify;
 
         readonly Dictionary<Color, Icon> _icons = new Dictionary<Color, Icon>();
         readonly ToolStripMenuItem _pauseItem = new ToolStripMenuItem("Pause notifications");
         readonly ToolStripMenuItem _autoRunItem = new ToolStripMenuItem("Start with Windows");
 
+        static double MonotonicSeconds()
+        {
+            return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+        }
+
         public TrayContext(bool showViewerOnStart)
         {
-            _viewer = new ViewerForm(_history, _targets, SetTarget);
+            IntPtr _ = _uiSync.Handle; // force UI-thread handle creation for BeginInvoke
+            _showViewerAfterStartup = showViewerOnStart;
+            _viewer = new ViewerForm(_history, _targets, SetTarget, delegate { RequestScan(true); });
             Log.Debug("elevated=" + Elevation.IsElevated);
 
             var menu = new ContextMenuStrip();
             var open = new ToolStripMenuItem("Show connected devices", null, delegate { ShowViewer(); });
-            var rescan = new ToolStripMenuItem("Rescan now", null, delegate { Scan(true); ShowViewer(); });
+            var rescan = new ToolStripMenuItem("Rescan now", null, delegate { ShowViewer(); RequestScan(true); });
             _pauseItem.Click += delegate { _muted = !_muted; _pauseItem.Checked = _muted; };
             _autoRunItem.Click += delegate { SetAutoStart(!_autoRunItem.Checked); _autoRunItem.Checked = IsAutoStart(); };
             menu.Items.Add(open);
@@ -926,7 +1313,7 @@ namespace UsbSpeedWatch
             menu.Items.Add(_pauseItem);
             menu.Items.Add(_autoRunItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("Exit", null, delegate { ExitApp(); }));
+            menu.Items.Add(new ToolStripMenuItem("Exit", null, delegate { BeginExit(); }));
             menu.Opening += delegate { _autoRunItem.Checked = IsAutoStart(); _pauseItem.Checked = _muted; };
 
             _tray.ContextMenuStrip = menu;
@@ -938,13 +1325,15 @@ namespace UsbSpeedWatch
             _window = new HiddenWindow(OnDeviceChange);
 
             _debounce.Interval = 2000;
-            _debounce.Tick += delegate { _debounce.Stop(); _followupsLeft = 2; Scan(true); _followup.Start(); };
+            _debounce.Tick += delegate { _debounce.Stop(); _followupsLeft = 2; RequestScan(true); _followup.Start(); };
+            _removalDebounce.Interval = 300;
+            _removalDebounce.Tick += delegate { _removalDebounce.Stop(); RequestScan(true); };
             _followup.Interval = 3000;
-            _followup.Tick += delegate { Scan(true); if (--_followupsLeft <= 0) _followup.Stop(); };
+            _followup.Tick += delegate { RequestScan(true); if (--_followupsLeft <= 0) _followup.Stop(); };
 
             // Runs only while a drive is being reconnected, to check the new speed.
             _verify.Interval = 4000;
-            _verify.Tick += delegate { Scan(false); };
+            _verify.Tick += delegate { RequestScan(true); };
 
             // First scan happens after the message loop is alive: no notification flood.
             var startup = new System.Windows.Forms.Timer();
@@ -953,9 +1342,7 @@ namespace UsbSpeedWatch
             {
                 startup.Stop();
                 startup.Dispose();
-                Scan(false);
-                _startupDone = true;
-                if (showViewerOnStart) ShowViewer();
+                RequestScan(false);
             };
             startup.Start();
         }
@@ -964,24 +1351,71 @@ namespace UsbSpeedWatch
         {
             if (_exiting) return;
             Log.Debug("device change reason=0x" + reason.ToString("X"));
-            if (reason == 0x8004 || reason == 0x8001)   // removal complete: rescan now so a fast replug counts as new
+            if (reason == 0x8004)   // DBT_DEVICEREMOVECOMPLETE: coalesce removal bursts without cancelling arrival debounce
             {
-                _debounce.Stop();
-                Scan(false);
+                _removalDebounce.Stop();
+                _removalDebounce.Start();
                 return;
             }
-            _debounce.Stop();
-            _debounce.Start();   // arrival / nodes changed: let enumeration settle first
+            if (reason == 0x8000 || reason == 0x0007) // DBT_DEVICEARRIVAL / DBT_DEVNODES_CHANGED
+            {
+                _debounce.Stop();
+                _debounce.Start();   // let enumeration settle first
+            }
         }
 
-        void Scan(bool notify)
+        void RequestScan(bool notify)
+        {
+            if (_exiting) return;
+            if (_scanRunning)
+            {
+                _scanQueued = true;
+                _queuedNotify = _queuedNotify || notify;
+                return;
+            }
+            _scanRunning = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ScanResult res = null;
+                try
+                {
+                    res = UsbScanner.Scan();
+                    RegistryInfo info = RegistryInfo.Load(res.Devices);
+                    foreach (UsbDevice d in res.Devices) info.Enrich(d);
+                }
+                catch (Exception ex) { Log.Write("scan worker: " + ex.Message); }
+
+                if (_exiting || !_uiSync.IsHandleCreated) return;
+                try
+                {
+                    _uiSync.BeginInvoke(new Action(delegate
+                    {
+                        _scanRunning = false;
+                        if (!_exiting && res != null) ApplyScanResult(res, notify);
+                        if (!_exiting && _scanQueued)
+                        {
+                            bool nextNotify = _queuedNotify;
+                            _scanQueued = false;
+                            _queuedNotify = false;
+                            RequestScan(nextNotify);
+                        }
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        void ApplyScanResult(ScanResult res, bool notify)
         {
             try
             {
-                List<UsbDevice> devices = UsbScanner.Scan();
-                RegistryInfo info = RegistryInfo.Load();
-                foreach (UsbDevice d in devices) info.Enrich(d);
-                Log.Debug("scan: " + devices.Count + " port(s), notify=" + notify);
+                List<UsbDevice> devices = res.Devices;
+                Log.Debug("scan: " + devices.Count + " port(s), notify=" + notify + " failedHubs=" + res.FailedHubs.Count);
+                if (res.HubEnumFailed)
+                {
+                    if (!_startupDone) FinishStartup();
+                    return;
+                }
 
                 var current = new Dictionary<string, UsbDevice>(StringComparer.OrdinalIgnoreCase);
                 foreach (UsbDevice d in devices)
@@ -990,7 +1424,23 @@ namespace UsbSpeedWatch
                     current[d.Key] = d;
                 }
 
-                DateTime now = DateTime.Now;
+                // Preserve prior snapshot entries for hubs that transiently failed to open.
+                if (res.FailedHubs.Count > 0)
+                {
+                    foreach (var kv in _last)
+                    {
+                        if (!current.ContainsKey(kv.Key) && res.FailedHubs.Contains(kv.Value.HubPath))
+                        {
+                            current[kv.Key] = kv.Value;
+                            devices.Add(kv.Value);
+                        }
+                    }
+                }
+
+                double now = MonotonicSeconds();
+                bool historyDirty = false;
+                bool allowNotify = notify && _startupDone;
+
                 foreach (var kv in current)
                 {
                     UsbDevice d = kv.Value;
@@ -998,34 +1448,68 @@ namespace UsbSpeedWatch
                     if (!_last.TryGetValue(kv.Key, out prev))
                     {
                         _firstSeen[kv.Key] = now;
-                        if (d.IsStorage) _history.Record(d);
+                        if (d.IsStorage && _history.Record(d, false)) historyDirty = true;
                         int target = _targets.Get(d);
                         bool retrying = d.IsStorage && target > 0 && d.Mbps < target;
-                        if (notify && _startupDone && !_muted && d.IsStorage && !retrying)
+                        RetryState st;
+                        bool handledByRetrySuccess = _retry.TryGetValue(kv.Key, out st) && st.Attempts > 0 && target > 0 && d.Mbps >= target;
+                        if (allowNotify && !_muted && d.IsStorage && !retrying && !handledByRetrySuccess)
                             Announce(d, false);
-                        else if (!notify)
+                        else
+                            SetTrayFor(d);
+                    }
+                    else if (!prev.IsStorage && d.IsStorage)
+                    {
+                        if (_history.Record(d, false)) historyDirty = true;
+                        int target = _targets.Get(d);
+                        bool retrying = target > 0 && d.Mbps < target;
+                        if (allowNotify && !_muted && !retrying)
+                            Announce(d, false);
+                        else
                             SetTrayFor(d);
                     }
                     else if (d.Mbps > prev.Mbps)
                     {
-                        DateTime seen;
+                        double seen;
                         _firstSeen.TryGetValue(kv.Key, out seen);
-                        if (d.IsStorage) _history.Record(d);
+                        if (d.IsStorage && _history.Record(d, false)) historyDirty = true;
                         int target = _targets.Get(d);
                         bool retrying = d.IsStorage && target > 0 && d.Mbps < target;
-                        if (notify && !_muted && d.IsStorage && !retrying && (now - seen).TotalSeconds < 20)
+                        RetryState st;
+                        bool handledByRetrySuccess = _retry.TryGetValue(kv.Key, out st) && st.Attempts > 0 && target > 0 && d.Mbps >= target;
+                        if (allowNotify && !_muted && d.IsStorage && !retrying && !handledByRetrySuccess && (now - seen) < 20.0)
                             Announce(d, true);
                         SetTrayFor(d);
                     }
                 }
+                if (historyDirty) _history.Save();
+
                 _last.Clear();
                 foreach (var kv in current) _last[kv.Key] = kv.Value;
 
-                ProcessTargets(current);
+                var staleFirstSeen = new List<string>();
+                foreach (string k in _firstSeen.Keys)
+                    if (!current.ContainsKey(k)) staleFirstSeen.Add(k);
+                foreach (string k in staleFirstSeen) _firstSeen.Remove(k);
 
-                if (_viewer.Visible) _viewer.Reload();
+                _lastDevices = devices;
+
+                ProcessTargets(current, res.FailedHubs);
+
+                if (!_startupDone) FinishStartup();
+                if (_viewer.Visible) _viewer.UpdateDevices(_lastDevices);
             }
-            catch (Exception ex) { Log.Write("scan: " + ex.Message); }
+            catch (Exception ex) { Log.Write("apply scan: " + ex.Message); }
+        }
+
+        void FinishStartup()
+        {
+            _startupDone = true;
+            if (_showViewerAfterStartup)
+            {
+                _showViewerAfterStartup = false;
+                ShowViewer();
+            }
         }
 
         void Announce(UsbDevice d, bool upgrade)
@@ -1051,13 +1535,14 @@ namespace UsbSpeedWatch
 
         // Power-cycles a drive's port when it linked slower than the target
         // the user chose for that drive. Opt-in, capped, and admin-only.
-        void ProcessTargets(Dictionary<string, UsbDevice> current)
+        void ProcessTargets(Dictionary<string, UsbDevice> current, HashSet<string> failedHubs)
         {
-            DateTime now = DateTime.Now;
+            double now = MonotonicSeconds();
 
             foreach (var kv in current)
             {
                 UsbDevice d = kv.Value;
+                if (failedHubs != null && failedHubs.Contains(d.HubPath)) continue;
                 if (!d.IsStorage || _targets.Get(d) <= 0)
                 {
                     _retry.Remove(kv.Key);
@@ -1066,7 +1551,7 @@ namespace UsbSpeedWatch
                 if (!_retry.ContainsKey(kv.Key))
                 {
                     var created = new RetryState();
-                    created.Last = now;   // let the first enumeration settle
+                    created.LastSeconds = now;   // let the first enumeration settle
                     _retry[kv.Key] = created;
                 }
             }
@@ -1076,14 +1561,16 @@ namespace UsbSpeedWatch
             {
                 string key = kv.Key;
                 RetryState st = kv.Value;
+                if (st.InFlight) continue;
                 UsbDevice d;
                 if (!current.TryGetValue(key, out d))
                 {
                     // A reconnect of ours takes the device away for a few seconds.
                     // After a give-up / error (Done), any absence is a real unplug.
-                    if (st.Done || (now - st.Last).TotalSeconds > 12) drop.Add(key);
+                    if (st.Done || (now - st.LastSeconds) > 12.0) drop.Add(key);
                     continue;
                 }
+                if (failedHubs != null && failedHubs.Contains(d.HubPath)) continue;
                 int target = _targets.Get(d);
                 if (target <= 0) { drop.Add(key); continue; }
                 if (d.Mbps >= target)
@@ -1091,49 +1578,83 @@ namespace UsbSpeedWatch
                     drop.Add(key);
                     if (st.Attempts > 0)
                     {
-                        _history.Record(d);
-                        Popup.Show(d, _history.Best(d), true);
-                        SetTrayFor(d);
+                        _history.Record(d, true);
+                        if (!_muted) Announce(d, true);
+                        else SetTrayFor(d);
                     }
                     continue;
                 }
                 if (st.Done) continue;
-                if ((now - st.Last).TotalSeconds < 8) continue;
+                if ((now - st.LastSeconds) < 8.0) continue;
 
                 if (st.Attempts >= MaxAttempts)
                 {
                     st.Done = true;
-                    Popup.ShowMessage("Still " + SpeedText.Speed(d.Mbps),
-                        d.Name + "\r\nGave up after " + MaxAttempts + " reconnects. Try another port or cable, ideally a USB 3 port directly on the PC.", true);
+                    if (!_muted)
+                        Popup.ShowMessage("Still " + SpeedText.Speed(d.Mbps),
+                            d.Name + "\r\nGave up after " + MaxAttempts + " reconnects. Try another port or cable, ideally a USB 3 port directly on the PC.", true);
                     continue;
                 }
                 if (!Elevation.IsElevated)
                 {
                     st.Done = true;
                     Log.Write("reconnect " + d.Name + " skipped: not elevated");
-                    Popup.ShowMessage("Administrator needed",
-                        "Auto-reconnect needs USB Speed Watch to run as administrator. Use the tray menu to exit, then start it as administrator.", true);
+                    if (!_muted)
+                        Popup.ShowMessage("Administrator needed",
+                            "Auto-reconnect needs USB Speed Watch to run elevated. Right-click the drive in USB Speed Watch to set up elevated auto-reconnect.", true);
                     continue;
                 }
 
                 st.Attempts++;
-                st.Last = now;
-                string error;
-                bool ok = DeviceControl.Reconnect(d, out error);
-                Log.Debug("reconnect " + d.Name + " #" + st.Attempts + " ok=" + ok + " " + error);
-                if (ok)
+                st.LastSeconds = now;
+                st.InFlight = true;
+                UsbDevice targetDevice = d;
+                RetryState state = st;
+                ThreadPool.QueueUserWorkItem(delegate
                 {
-                    if (!_verify.Enabled) _verify.Start();
-                }
-                else
-                {
-                    st.Done = true;
-                    Popup.ShowMessage("Reconnect failed", error, true);
-                }
+                    string error = null;
+                    bool ok = false;
+                    try
+                    {
+                        ok = DeviceControl.Reconnect(targetDevice, out error);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write("reconnect worker: " + ex);
+                        error = "Unexpected reconnect error: " + ex.Message;
+                        ok = false;
+                    }
+                    Log.Debug("reconnect " + targetDevice.Name + " #" + state.Attempts + " ok=" + ok + " " + error);
+                    if (_exiting || !_uiSync.IsHandleCreated) return;
+                    try
+                    {
+                        _uiSync.BeginInvoke(new Action(delegate
+                        {
+                            state.InFlight = false;
+                            state.LastSeconds = MonotonicSeconds();
+                            if (_exiting) return;
+                            if (ok)
+                            {
+                                if (!_verify.Enabled) _verify.Start();
+                            }
+                            else
+                            {
+                                state.Done = true;
+                                if (!_muted) Popup.ShowMessage("Reconnect failed", error, true);
+                            }
+                            UpdateVerifyTimer();
+                        }));
+                    }
+                    catch { }
+                });
             }
 
             foreach (string key in drop) _retry.Remove(key);
+            UpdateVerifyTimer();
+        }
 
+        void UpdateVerifyTimer()
+        {
             bool pending = false;
             foreach (var kv in _retry)
                 if (!kv.Value.Done) { pending = true; break; }
@@ -1146,40 +1667,50 @@ namespace UsbSpeedWatch
 
         void SetTarget(UsbDevice d, int mbps)
         {
-            if (!d.IsStorage) return;
+            if (!d.IsStorage || !d.HasSerial) return;
             if (mbps > 0)
             {
                 string warning = "Power-cycle this drive's USB port (it disappears for a few seconds) up to " + MaxAttempts +
-                                 " times until it links at " + SpeedText.Speed(mbps) + "?\r\n\r\nDo not do this while files are open on the drive.";
+                                 " times until it links at " + SpeedText.Speed(mbps) + "?\r\n\r\nDrives with open files are skipped, but avoid enabling this while writing to the drive.";
                 if (MessageBox.Show(warning, "USB Speed Watch", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
                     return;
 
                 if (!Elevation.IsElevated)
                 {
-                    if (MessageBox.Show("Auto-reconnect needs administrator rights.\r\n\r\nUSB Speed Watch will restart elevated now, and start elevated at every login without a UAC prompt.\r\n\r\nContinue?",
+                    if (MessageBox.Show("Auto-reconnect needs administrator rights.\r\n\r\nUSB Speed Watch will copy itself to Program Files, install an elevated logon task (no UAC prompt later), and restart elevated.\r\n\r\nContinue?",
                         "USB Speed Watch", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
                         return;
                     int previous = _targets.Get(d);
-                    _targets.Set(d, mbps);
+                    if (!_targets.Set(d, mbps))
+                    {
+                        MessageBox.Show("Could not save target settings.", "USB Speed Watch", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return;
+                    }
                     try
                     {
                         Elevation.InstallAndRestart();
-                        ExitApp();
+                        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                            if (k != null) k.DeleteValue(RunValue, false);
+                        BeginExit();
                     }
                     catch (Exception ex)
                     {
                         _targets.Set(d, previous);
                         Log.Write("elevate: " + ex.Message);
-                        MessageBox.Show("Administrator rights were not granted, so auto-reconnect is off.",
-                            "USB Speed Watch", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show(ex.Message, "USB Speed Watch", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     return;
                 }
             }
 
-            _targets.Set(d, mbps);
-            _viewer.Reload();
-            Scan(false);
+            if (!_targets.Set(d, mbps))
+            {
+                MessageBox.Show("Could not save target settings.", "USB Speed Watch", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            _retry.Remove(d.Key);
+            if (_viewer.Visible) _viewer.UpdateDevices(_lastDevices);
+            RequestScan(false);
         }
 
         void SetTrayIcon(Color color)
@@ -1187,21 +1718,29 @@ namespace UsbSpeedWatch
             Icon icon;
             if (!_icons.TryGetValue(color, out icon))
             {
-                var bmp = new Bitmap(16, 16);
-                using (var g = Graphics.FromImage(bmp))
+                using (var bmp = new Bitmap(16, 16))
                 {
-                    g.Clear(Color.Transparent);
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    using (var b = new SolidBrush(color)) g.FillEllipse(b, 1, 1, 14, 14);
-                    using (var pen = new Pen(Color.FromArgb(40, 0, 0, 0), 1f)) g.DrawEllipse(pen, 1, 1, 13, 13);
-                    using (var pen = new Pen(Color.White, 1.6f))
+                    using (var g = Graphics.FromImage(bmp))
                     {
-                        g.DrawLine(pen, 4, 8, 12, 8);
-                        g.DrawLine(pen, 8, 8, 8, 4);
-                        g.DrawLine(pen, 8, 8, 8, 12);
+                        g.Clear(Color.Transparent);
+                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                        using (var b = new SolidBrush(color)) g.FillEllipse(b, 1, 1, 14, 14);
+                        using (var pen = new Pen(Color.FromArgb(40, 0, 0, 0), 1f)) g.DrawEllipse(pen, 1, 1, 13, 13);
+                        using (var pen = new Pen(Color.White, 1.6f))
+                        {
+                            g.DrawLine(pen, 4, 8, 12, 8);
+                            g.DrawLine(pen, 8, 8, 8, 4);
+                            g.DrawLine(pen, 8, 8, 8, 12);
+                        }
                     }
+                    IntPtr hIcon = bmp.GetHicon();
+                    try
+                    {
+                        using (Icon raw = Icon.FromHandle(hIcon))
+                            icon = (Icon)raw.Clone();
+                    }
+                    finally { DestroyIcon(hIcon); }
                 }
-                icon = Icon.FromHandle(bmp.GetHicon());
                 _icons[color] = icon;
             }
             _tray.Icon = icon;
@@ -1209,6 +1748,7 @@ namespace UsbSpeedWatch
 
         void ShowViewer()
         {
+            _viewer.UpdateDevices(_lastDevices);
             if (!_viewer.Visible) _viewer.Show();
             if (_viewer.WindowState == FormWindowState.Minimized) _viewer.WindowState = FormWindowState.Normal;
             _viewer.Activate();
@@ -1224,35 +1764,67 @@ namespace UsbSpeedWatch
         static void SetAutoStart(bool on)
         {
             bool elevated = Elevation.IsElevated;
-            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+            if (on && elevated)
             {
-                // Never keep both mechanisms: the task must win the login race.
-                if (on && !elevated) k.SetValue(RunValue, "\"" + Application.ExecutablePath + "\"");
-                else k.DeleteValue(RunValue, false);
+                try
+                {
+                    Elevation.CreateTask(false);
+                    using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                        if (k != null) k.DeleteValue(RunValue, false);
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("autostart on: " + ex.Message);
+                    MessageBox.Show("Could not enable Start with Windows: " + ex.Message, "USB Speed Watch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                return;
             }
-            if (on && elevated) Elevation.CreateTask(false);
-            else if (!on && Elevation.TaskExists()) Elevation.DeleteTask();
+            if (on)
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                    if (k != null) k.SetValue(RunValue, "\"" + Application.ExecutablePath + "\"");
+                return;
+            }
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                if (k != null) k.DeleteValue(RunValue, false);
+            if (Elevation.TaskExists())
+            {
+                try { Elevation.DeleteTask(); }
+                catch (Exception ex)
+                {
+                    Log.Write("autostart off: " + ex.Message);
+                    MessageBox.Show("Could not remove the elevated logon task: " + ex.Message, "USB Speed Watch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
         }
 
-        void ExitApp()
+        void BeginExit()
         {
             _exiting = true;
-            _tray.Visible = false;
-            _viewer.Dispose();
-            Application.Exit();
+            if (_uiSync.IsHandleCreated) _uiSync.BeginInvoke(new Action(Application.Exit));
+            else Application.Exit();
         }
 
         protected override void ExitThreadCore()
         {
             _exiting = true;
+            _debounce.Stop(); _debounce.Dispose();
+            _removalDebounce.Stop(); _removalDebounce.Dispose();
+            _followup.Stop(); _followup.Dispose();
+            _verify.Stop(); _verify.Dispose();
             _tray.Visible = false;
+            if (_tray.ContextMenuStrip != null) _tray.ContextMenuStrip.Dispose();
             _tray.Dispose();
-            if (_window != null) _window.DestroyHandle();
+            foreach (Icon ic in _icons.Values) ic.Dispose();
+            _icons.Clear();
+            if (!_viewer.IsDisposed) _viewer.Dispose();
+            if (_window != null) _window.Dispose();
+            if (!_uiSync.IsDisposed) _uiSync.Dispose();
             base.ExitThreadCore();
         }
     }
 
-    class HiddenWindow : NativeWindow
+    class HiddenWindow : NativeWindow, IDisposable
     {
         const int DEVICE_NOTIFY_WINDOW_HANDLE = 0;
         const int DBT_DEVTYP_DEVICEINTERFACE = 5;
@@ -1270,8 +1842,11 @@ namespace UsbSpeedWatch
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         static extern IntPtr RegisterDeviceNotification(IntPtr recipient, ref DevBroadcastDeviceInterface filter, int flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UnregisterDeviceNotification(IntPtr handle);
 
         readonly Action<int> _onChange;
+        IntPtr _notifyHandle;
 
         public HiddenWindow(Action<int> onChange)
         {
@@ -1286,135 +1861,269 @@ namespace UsbSpeedWatch
             filter.Size = Marshal.SizeOf(typeof(DevBroadcastDeviceInterface));
             filter.DeviceType = DBT_DEVTYP_DEVICEINTERFACE;
             filter.ClassGuid = GUID_DEVINTERFACE_USB_DEVICE;
-            IntPtr reg = RegisterDeviceNotification(Handle, ref filter, DEVICE_NOTIFY_WINDOW_HANDLE);
-            Log.Debug("hidden window=" + Handle + " registration=" + reg + " err=" + Marshal.GetLastWin32Error());
+            _notifyHandle = RegisterDeviceNotification(Handle, ref filter, DEVICE_NOTIFY_WINDOW_HANDLE);
+            Log.Debug("hidden window=" + Handle + " registration=" + _notifyHandle + " err=" + Marshal.GetLastWin32Error());
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == 0x0219 && _onChange != null) _onChange(m.WParam.ToInt32());   // WM_DEVICECHANGE
+            if (m.Msg == 0x0219 && _onChange != null)
+                _onChange(unchecked((int)m.WParam.ToInt64()));   // WM_DEVICECHANGE
             base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (_notifyHandle != IntPtr.Zero)
+            {
+                UnregisterDeviceNotification(_notifyHandle);
+                _notifyHandle = IntPtr.Zero;
+            }
+            if (Handle != IntPtr.Zero) DestroyHandle();
         }
     }
 
     // ------------------------------------------------------------------
     // Elevated start: power-cycling needs admin. A logon scheduled task
-    // with highest privileges starts the app with no UAC prompt.
+    // with highest privileges starts the app from Program Files with no UAC prompt.
     // ------------------------------------------------------------------
     static class Elevation
     {
         public const string TaskName = "UsbSpeedWatch";
-        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string RunValue = "UsbSpeedWatch";
 
-        public static bool IsElevated
-        {
-            get
-            {
-                try
-                {
-                    var id = System.Security.Principal.WindowsIdentity.GetCurrent();
-                    return new System.Security.Principal.WindowsPrincipal(id).IsInRole(
-                        System.Security.Principal.WindowsBuiltInRole.Administrator);
-                }
-                catch { return false; }
-            }
-        }
+        public static readonly bool IsElevated = CheckElevated();
 
-        public static bool TaskExists()
+        static bool CheckElevated()
         {
             try
             {
-                var psi = new ProcessStartInfo("schtasks.exe", "/Query /TN \"" + TaskName + "\"");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                using (Process p = Process.Start(psi))
-                {
-                    p.StandardOutput.ReadToEnd();
-                    p.StandardError.ReadToEnd();
-                    p.WaitForExit();
-                    return p.ExitCode == 0;
-                }
+                using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                    return new System.Security.Principal.WindowsPrincipal(id).IsInRole(
+                        System.Security.Principal.WindowsBuiltInRole.Administrator);
             }
             catch { return false; }
         }
 
-        static void RunHidden(string fileName, string arguments)
+        public static string CurrentUserSid()
+        {
+            using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                return id.User != null ? id.User.Value : "";
+        }
+
+        static string InstalledExePath()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "UsbSpeedWatch");
+            return Path.Combine(dir, "UsbSpeedWatch.exe");
+        }
+
+        static string SchTasksPath()
+        {
+            return Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+        }
+
+        public static bool TaskExists()
+        {
+            object svc = null, folder = null, task = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Schedule.Service");
+                if (t == null) return false;
+                svc = Activator.CreateInstance(t);
+                t.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
+                folder = t.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
+                task = folder.GetType().InvokeMember("GetTask", System.Reflection.BindingFlags.InvokeMethod, null, folder, new object[] { TaskName });
+                return task != null;
+            }
+            catch (System.Reflection.TargetInvocationException tie)
+            {
+                Exception inner = tie.InnerException;
+                if (inner is FileNotFoundException) return false;
+                if (inner is UnauthorizedAccessException) return true;
+                var com = inner as COMException;
+                if (com != null)
+                {
+                    if ((uint)com.ErrorCode == 0x80070002u) return false; // ERROR_FILE_NOT_FOUND
+                    if ((uint)com.ErrorCode == 0x80070005u) return true;  // E_ACCESSDENIED (task exists)
+                }
+                return false;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (UnauthorizedAccessException) { return true; }
+            catch { return false; }
+            finally
+            {
+                if (task != null) try { Marshal.FinalReleaseComObject(task); } catch { }
+                if (folder != null) try { Marshal.FinalReleaseComObject(folder); } catch { }
+                if (svc != null) try { Marshal.FinalReleaseComObject(svc); } catch { }
+            }
+        }
+
+        static int RunHidden(string fileName, string arguments)
         {
             var psi = new ProcessStartInfo(fileName, arguments);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.WindowStyle = ProcessWindowStyle.Hidden;
-            using (Process p = Process.Start(psi)) p.WaitForExit();
+            using (Process p = Process.Start(psi))
+            {
+                p.WaitForExit();
+                return p.ExitCode;
+            }
         }
 
-        // Must be called from an elevated process.
+        // Must be called from an elevated process. Copies the binary into Program Files
+        // (admin-only writable) and registers a logon task via UTF-16 XML (no cmd.exe).
         public static void CreateTask(bool startNow)
         {
-            string cmd = Path.Combine(Path.GetTempPath(), "usb-speed-watch-task.cmd");
-            var sb = new StringBuilder();
-            sb.AppendLine("@echo off");
-            sb.AppendLine("schtasks /Create /TN \"" + TaskName + "\" /TR \"\\\"" + Application.ExecutablePath + "\\\"\" /SC ONLOGON /RL HIGHEST /F >nul 2>&1");
-            if (startNow) sb.AppendLine("ping -n 3 127.0.0.1 >nul & schtasks /Run /TN \"" + TaskName + "\" >nul 2>&1");
-            File.WriteAllText(cmd, sb.ToString(), Encoding.ASCII);
-            RunHidden("cmd.exe", "/c \"" + cmd + "\"");
+            string targetExe = InstalledExePath();
+            string targetDir = Path.GetDirectoryName(targetExe);
+            Directory.CreateDirectory(targetDir);
+
+            string currentExe = Path.GetFullPath(Application.ExecutablePath);
+            if (!string.Equals(currentExe, Path.GetFullPath(targetExe), StringComparison.OrdinalIgnoreCase))
+                File.Copy(currentExe, targetExe, true);
+
+            string sid = System.Security.SecurityElement.Escape(CurrentUserSid());
+            string cmdEscaped = System.Security.SecurityElement.Escape(targetExe);
+            string xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "  <Triggers>\r\n" +
+                "    <LogonTrigger>\r\n" +
+                "      <Enabled>true</Enabled>\r\n" +
+                "      <UserId>" + sid + "</UserId>\r\n" +
+                "    </LogonTrigger>\r\n" +
+                "  </Triggers>\r\n" +
+                "  <Principals>\r\n" +
+                "    <Principal id=\"Author\">\r\n" +
+                "      <UserId>" + sid + "</UserId>\r\n" +
+                "      <LogonType>InteractiveToken</LogonType>\r\n" +
+                "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                "    </Principal>\r\n" +
+                "  </Principals>\r\n" +
+                "  <Settings>\r\n" +
+                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+                "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
+                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                "    <Enabled>true</Enabled>\r\n" +
+                "  </Settings>\r\n" +
+                "  <Actions Context=\"Author\">\r\n" +
+                "    <Exec>\r\n" +
+                "      <Command>" + cmdEscaped + "</Command>\r\n" +
+                "    </Exec>\r\n" +
+                "  </Actions>\r\n" +
+                "</Task>\r\n";
+
+            // Write XML inside the admin-only Program Files directory to avoid temp-folder races.
+            string xmlPath = Path.Combine(targetDir, "task-" + Guid.NewGuid().ToString("N") + ".xml");
+            try
+            {
+                File.WriteAllText(xmlPath, xml, Encoding.Unicode);
+                int code = RunHidden(SchTasksPath(), "/Create /TN \"" + TaskName + "\" /XML \"" + xmlPath + "\" /F");
+                if (code != 0) throw new Exception("schtasks /Create failed (exit code " + code + ").");
+            }
+            finally
+            {
+                try { if (File.Exists(xmlPath)) File.Delete(xmlPath); } catch { }
+            }
+
+            if (startNow)
+            {
+                var psi = new ProcessStartInfo(targetExe, "-wait");
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+            }
         }
 
-        // Must be called from an elevated process.
         public static void DeleteTask()
         {
-            RunHidden("schtasks.exe", "/Delete /TN \"" + TaskName + "\" /F");
-        }
-
-        // Called from a non-elevated process: one UAC prompt creates the task,
-        // removes the old Run-key entry, then starts the elevated instance.
-        public static void InstallAndRestart()
-        {
-            string cmd = Path.Combine(Path.GetTempPath(), "usb-speed-watch-task.cmd");
-            var sb = new StringBuilder();
-            sb.AppendLine("@echo off");
-            sb.AppendLine("schtasks /Create /TN \"" + TaskName + "\" /TR \"\\\"" + Application.ExecutablePath + "\\\"\" /SC ONLOGON /RL HIGHEST /F >nul 2>&1");
-            sb.AppendLine("reg delete \"HKCU\\" + RunKey + "\" /v " + RunValue + " /f >nul 2>&1");
-            sb.AppendLine("ping -n 3 127.0.0.1 >nul & schtasks /Run /TN \"" + TaskName + "\" >nul 2>&1");
-            File.WriteAllText(cmd, sb.ToString(), Encoding.ASCII);
-
-            var psi = new ProcessStartInfo("cmd.exe", "/c \"" + cmd + "\"");
+            if (IsElevated)
+            {
+                int code = RunHidden(SchTasksPath(), "/Delete /TN \"" + TaskName + "\" /F");
+                if (code != 0) throw new Exception("schtasks /Delete failed (exit code " + code + ").");
+                return;
+            }
+            var psi = new ProcessStartInfo(SchTasksPath(), "/Delete /TN \"" + TaskName + "\" /F");
             psi.UseShellExecute = true;
             psi.Verb = "runas";
             psi.WindowStyle = ProcessWindowStyle.Hidden;
-            Process.Start(psi);
+            using (Process p = Process.Start(psi))
+            {
+                p.WaitForExit();
+                if (p.ExitCode != 0) throw new Exception("schtasks /Delete failed (exit code " + p.ExitCode + ").");
+            }
+        }
+
+        // Called from a non-elevated process: elevates this executable directly with
+        // -install-task (no temp .cmd script), waits for verification, then lets the caller exit.
+        public static void InstallAndRestart()
+        {
+            string sid = CurrentUserSid();
+            var psi = new ProcessStartInfo(Application.ExecutablePath, "-install-task " + sid);
+            psi.UseShellExecute = true;
+            psi.Verb = "runas";
+            psi.WindowStyle = ProcessWindowStyle.Hidden;
+            using (Process p = Process.Start(psi))
+            {
+                p.WaitForExit();
+                if (p.ExitCode == 2)
+                    throw new Exception("Elevated under a different user account. Auto-reconnect requires your current account to be an administrator.");
+                if (p.ExitCode != 0)
+                    throw new Exception("Could not install elevated startup task (exit code " + p.ExitCode + ").");
+            }
         }
     }
 
     static class Program
     {
         [STAThread]
-        static void Main(string[] args)
+        static int Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "-install-task")
+            {
+                try
+                {
+                    if (!Elevation.IsElevated || args.Length < 2) return 1;
+                    if (!string.Equals(args[1], Elevation.CurrentUserSid(), StringComparison.OrdinalIgnoreCase))
+                        return 2;
+                    Elevation.CreateTask(true);
+                    return 0;
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("install-task: " + ex.Message);
+                    return 1;
+                }
+            }
+
             if (args.Length > 0 && args[0] == "-dump")
             {
-                var devices = UsbScanner.Scan();
-                RegistryInfo info = RegistryInfo.Load();
-                foreach (UsbDevice d in devices) info.Enrich(d);
+                var res = UsbScanner.Scan();
+                RegistryInfo info = RegistryInfo.Load(res.Devices);
+                foreach (UsbDevice d in res.Devices) info.Enrich(d);
                 History history = History.Load();
-                foreach (UsbDevice d in devices) if (!d.IsHub && d.IsStorage) history.Record(d);
-                history.WriteDump(devices);
-                return;
+                bool dirty = false;
+                foreach (UsbDevice d in res.Devices)
+                    if (!d.IsHub && d.DeviceClass != 9 && d.IsStorage && history.Record(d, false)) dirty = true;
+                if (dirty) history.Save();
+                history.WriteDump(res.Devices);
+                return 0;
             }
 
             if (args.Length > 0 && args[0] == "-test")
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                var all = UsbScanner.Scan();
-                RegistryInfo info = RegistryInfo.Load();
+                var all = UsbScanner.Scan().Devices;
+                RegistryInfo info = RegistryInfo.Load(all);
                 UsbDevice sample = null;
                 foreach (UsbDevice d in all)
                 {
                     info.Enrich(d);
-                    if (sample == null && d.IsStorage) sample = d;
+                    if (sample == null && !d.IsHub && d.DeviceClass != 9 && d.IsStorage) sample = d;
                 }
                 if (sample == null)
                 {
@@ -1422,27 +2131,56 @@ namespace UsbSpeedWatch
                     sample.Name = "Test USB Drive";
                     sample.Speed = 2;
                     sample.BcdUsb = 0x0300;
+                    sample.IsSuperSpeedCapable = true;
                     sample.Vid = 0x1234;
                     sample.Pid = 0x5678;
                     sample.IsStorage = true;
                 }
                 Popup.Show(sample, 0, false);
-                var quit = new System.Windows.Forms.Timer();
-                quit.Interval = 6000;
-                quit.Tick += delegate { quit.Stop(); Application.Exit(); };
-                quit.Start();
-                Application.Run();
-                return;
+                using (var quit = new System.Windows.Forms.Timer())
+                {
+                    quit.Interval = 6000;
+                    quit.Tick += delegate { quit.Stop(); Application.Exit(); };
+                    quit.Start();
+                    Application.Run();
+                }
+                return 0;
             }
 
+            bool waitForPrev = args.Length > 0 && args[0] == "-wait";
+            bool showView = args.Length > 0 && args[0] == "-view";
             bool created;
-            using (var mutex = new Mutex(true, "UsbSpeedWatch.SingleInstance", out created))
+            Mutex mutex;
+            try
             {
-                if (!created) return;
+                mutex = new Mutex(true, "UsbSpeedWatch.SingleInstance", out created);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // An elevated instance already owns the single-instance mutex.
+                return 0;
+            }
+            using (mutex)
+            {
+                bool acquired = created;
+                if (!acquired && waitForPrev)
+                {
+                    try { acquired = mutex.WaitOne(10000); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                }
+                if (!acquired) return 0;
+
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayContext(args.Length > 0 && args[0] == "-view"));
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
+                {
+                    Log.Write("ui exception: " + e.Exception);
+                };
+                Application.Run(new TrayContext(showView));
+                try { mutex.ReleaseMutex(); } catch { }
             }
+            return 0;
         }
     }
 }
