@@ -978,12 +978,13 @@ namespace UsbSpeedWatch
     }
 
     // ------------------------------------------------------------------
-    // Theme & native Windows 11 chrome helpers
+    // Theme & native Windows 11 chrome (warm paper / warm charcoal)
     // ------------------------------------------------------------------
     static class UiTheme
     {
         const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        const int DWMWA_CAPTION_COLOR = 35;
         const int DWMWCP_ROUND = 2;
 
         static readonly Font MenuFont = new Font("Segoe UI", 9.5f);
@@ -1025,26 +1026,32 @@ namespace UsbSpeedWatch
             }
         }
 
-        public static Color WindowBg { get { return IsDark ? Color.FromArgb(24, 25, 29) : Color.FromArgb(247, 248, 250); } }
-        public static Color SurfaceBg { get { return IsDark ? Color.FromArgb(30, 32, 38) : Color.White; } }
-        public static Color HeaderBg { get { return IsDark ? Color.FromArgb(36, 38, 46) : Color.FromArgb(243, 244, 246); } }
-        public static Color HoverBg { get { return IsDark ? Color.FromArgb(40, 44, 54) : Color.FromArgb(243, 246, 251); } }
-        public static Color SelectBg { get { return IsDark ? Color.FromArgb(42, 54, 78) : Color.FromArgb(232, 241, 255); } }
-        public static Color Border { get { return IsDark ? Color.FromArgb(52, 56, 68) : Color.FromArgb(224, 228, 235); } }
-        public static Color TextPrimary { get { return IsDark ? Color.FromArgb(243, 244, 246) : Color.FromArgb(17, 24, 39); } }
-        public static Color TextMuted { get { return IsDark ? Color.FromArgb(156, 163, 175) : Color.FromArgb(107, 114, 128); } }
-        public static Color WarnText { get { return IsDark ? Color.FromArgb(251, 176, 92) : Color.FromArgb(186, 82, 0); } }
-        public static Color AccentGreen { get { return IsDark ? Color.FromArgb(52, 211, 153) : Color.FromArgb(16, 152, 102); } }
-        public static Color AccentBlue { get { return IsDark ? Color.FromArgb(96, 165, 250) : Color.FromArgb(37, 99, 235); } }
-        public static Color AccentWarn { get { return IsDark ? Color.FromArgb(251, 146, 60) : Color.FromArgb(217, 119, 6); } }
+        // Warm paper in light mode, warm charcoal in dark mode.
+        public static Color WindowBg { get { return IsDark ? Color.FromArgb(37, 34, 32) : Color.FromArgb(250, 247, 242); } }
+        public static Color CardBg { get { return IsDark ? Color.FromArgb(47, 43, 40) : Color.White; } }
+        public static Color Border { get { return IsDark ? Color.FromArgb(58, 53, 50) : Color.FromArgb(226, 219, 209); } }
+        public static Color ButtonBorder { get { return IsDark ? Color.FromArgb(143, 134, 124) : Color.FromArgb(107, 99, 91); } }
+        public static Color HoverBg { get { return IsDark ? Color.FromArgb(52, 48, 44) : Color.FromArgb(241, 235, 227); } }
+        public static Color SelectBg { get { return IsDark ? Color.FromArgb(62, 57, 52) : Color.FromArgb(234, 227, 216); } }
+        public static Color TextPrimary { get { return IsDark ? Color.FromArgb(239, 233, 225) : Color.FromArgb(28, 24, 20); } }
+        public static Color TextSecondary { get { return IsDark ? Color.FromArgb(168, 159, 149) : Color.FromArgb(95, 87, 79); } }
+        public static Color Accent { get { return Color.FromArgb(221, 101, 40); } }
+        public static Color Green { get { return IsDark ? Color.FromArgb(74, 212, 124) : Color.FromArgb(22, 148, 74); } }
+        public static Color WarnText { get { return IsDark ? Color.FromArgb(245, 145, 82) : Color.FromArgb(194, 78, 24); } }
 
-        public static void ApplyWindowChrome(IntPtr hwnd, bool roundCorners)
+        public static void ApplyWindowChrome(IntPtr hwnd, bool roundCorners, bool tintCaption)
         {
             if (hwnd == IntPtr.Zero) return;
             try
             {
                 int dark = IsDark ? 1 : 0;
                 DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, 4);
+                if (tintCaption)
+                {
+                    // COLORREF is 0x00BBGGRR: match WindowBg (#252220 dark, #FAF7F2 light)
+                    int caption = IsDark ? 0x00202225 : 0x00F2F7FA;
+                    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref caption, 4);
+                }
                 if (roundCorners)
                 {
                     int pref = DWMWCP_ROUND;
@@ -1071,7 +1078,7 @@ namespace UsbSpeedWatch
         public static void ApplyMenuTheme(ContextMenuStrip menu)
         {
             menu.ShowImageMargin = false;
-            menu.BackColor = SurfaceBg;
+            menu.BackColor = CardBg;
             menu.ForeColor = TextPrimary;
             menu.Font = MenuFont;
             menu.Renderer = new ThemedMenuRenderer();
@@ -1082,7 +1089,7 @@ namespace UsbSpeedWatch
             public override Color MenuBorder { get { return Border; } }
             public override Color MenuItemBorder { get { return Color.Transparent; } }
             public override Color MenuItemSelected { get { return HoverBg; } }
-            public override Color ToolStripDropDownBackground { get { return SurfaceBg; } }
+            public override Color ToolStripDropDownBackground { get { return CardBg; } }
             public override Color SeparatorDark { get { return Border; } }
             public override Color SeparatorLight { get { return Border; } }
         }
@@ -1092,7 +1099,7 @@ namespace UsbSpeedWatch
             public ThemedMenuRenderer() : base(new ThemedColorTable()) { RoundedEdges = false; }
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
-                e.TextColor = e.Item.Enabled ? TextPrimary : TextMuted;
+                e.TextColor = e.Item.Enabled ? TextPrimary : TextSecondary;
                 base.OnRenderItemText(e);
             }
         }
@@ -1106,74 +1113,50 @@ namespace UsbSpeedWatch
         static Popup _current;
         readonly System.Windows.Forms.Timer _close;
         readonly Color _accent;
-        readonly Font _fEyebrow;
         readonly Font _fTitle;
         readonly Font _fDevice;
-        readonly Font _fMeta;
-        readonly Font _fVerdict;
+        readonly Font _fBody;
 
         public static void Show(UsbDevice d, int best, bool upgrade)
         {
             int severity;
             string verdict = SpeedText.Verdict(d, best, out severity);
-            Color accent = severity == 1 ? UiTheme.AccentWarn : (d.Mbps >= 5000 ? UiTheme.AccentGreen : UiTheme.AccentBlue);
-            string title = (upgrade ? "\u2191 Now " : "") + SpeedText.Speed(d.Mbps) + "  \u00b7  " + SpeedText.Link(d.Speed);
-            string meta = SpeedText.Throughput(d.Mbps) + (best > d.Mbps ? "  \u00b7  Best: " + SpeedText.Speed(best) : "");
-            Open(title, d.Name, meta, verdict, accent, severity == 1);
+            Color accent = severity == 1 ? UiTheme.Accent : (d.Mbps >= 5000 ? UiTheme.Green : UiTheme.TextSecondary);
+            string title = (upgrade ? "\u2191 Now " : "") + SpeedText.Speed(d.Mbps) + " \u00b7 " + SpeedText.Link(d.Speed);
+            string detail = SpeedText.Throughput(d.Mbps) +
+                            (best > d.Mbps ? " \u00b7 best " + SpeedText.Speed(best) : "") +
+                            "\r\n" + verdict;
+            Open(title, d.Name, detail, accent, severity == 1);
         }
 
         public static void ShowMessage(string title, string body, bool warning)
         {
-            Open(title, null, null, body, warning ? UiTheme.AccentWarn : UiTheme.AccentBlue, warning);
+            Open(title, null, body, warning ? UiTheme.Accent : UiTheme.TextSecondary, warning);
         }
 
-        static void Open(string title, string device, string meta, string verdict, Color accent, bool warning)
+        static void Open(string title, string device, string body, Color accent, bool warning)
         {
             if (_current != null && !_current.IsDisposed) _current.Close();
-            try { _current = new Popup(title, device, meta, verdict, accent, warning); _current.Show(); }
+            try { _current = new Popup(title, device, body, accent, warning); _current.Show(); }
             catch (Exception ex) { Log.Write("popup: " + ex.Message); }
         }
 
-        Popup(string title, string device, string meta, string verdict, Color accent, bool warning)
+        Popup(string title, string device, string body, Color accent, bool warning)
         {
             _accent = accent;
             float scale = 1f;
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
 
-            int w = (int)(400 * scale);
-            int padX = (int)(20 * scale);
-            int padTop = (int)(12 * scale);
-            int padBottom = (int)(14 * scale);
-            int contentW = w - padX - (int)(18 * scale);
+            int w = (int)(380 * scale);
+            int padX = (int)(18 * scale);
+            int padY = (int)(14 * scale);
+            int contentW = w - padX - (int)(16 * scale);
 
-            _fEyebrow = new Font("Segoe UI Semibold", 7.5f);
-            _fTitle = new Font("Segoe UI Semibold", 12.5f);
+            _fTitle = new Font("Georgia", 13f);
             _fDevice = new Font("Segoe UI Semibold", 9.5f);
-            _fMeta = new Font("Segoe UI", 8.5f);
-            _fVerdict = new Font("Segoe UI", 9f);
+            _fBody = new Font("Segoe UI", 9f);
 
-            int y = padTop;
-            var eyebrow = new Label();
-            eyebrow.Text = "USB SPEED WATCH";
-            eyebrow.Font = _fEyebrow;
-            eyebrow.ForeColor = UiTheme.TextMuted;
-            eyebrow.BackColor = Color.Transparent;
-            int eyeH = (int)(16 * scale);
-            eyebrow.SetBounds(padX, y, contentW - (int)(24 * scale), eyeH);
-            Controls.Add(eyebrow);
-
-            var closeHint = new Label();
-            closeHint.Text = "\u00d7";
-            closeHint.Font = _fTitle;
-            closeHint.ForeColor = UiTheme.TextMuted;
-            closeHint.BackColor = Color.Transparent;
-            closeHint.TextAlign = ContentAlignment.TopRight;
-            closeHint.Cursor = Cursors.Hand;
-            closeHint.SetBounds(w - (int)(34 * scale), (int)(6 * scale), (int)(24 * scale), (int)(24 * scale));
-            Controls.Add(closeHint);
-
-            y += eyeH + (int)(2 * scale);
-
+            int y = padY;
             Size titleSz = TextRenderer.MeasureText(title, _fTitle, new Size(contentW, 0), TextFormatFlags.SingleLine);
             var titleLabel = new Label();
             titleLabel.Text = title;
@@ -1194,31 +1177,18 @@ namespace UsbSpeedWatch
                 devLabel.BackColor = Color.Transparent;
                 devLabel.SetBounds(padX, y, contentW, devSz.Height + (int)(2 * scale));
                 Controls.Add(devLabel);
-                y += devSz.Height + (int)(2 * scale);
+                y += devSz.Height + (int)(3 * scale);
             }
 
-            if (!string.IsNullOrEmpty(meta))
-            {
-                Size metaSz = TextRenderer.MeasureText(meta, _fMeta, new Size(contentW, 0), TextFormatFlags.WordBreak);
-                var metaLabel = new Label();
-                metaLabel.Text = meta;
-                metaLabel.Font = _fMeta;
-                metaLabel.ForeColor = UiTheme.TextMuted;
-                metaLabel.BackColor = Color.Transparent;
-                metaLabel.SetBounds(padX, y, contentW, metaSz.Height + (int)(2 * scale));
-                Controls.Add(metaLabel);
-                y += metaSz.Height + (int)(6 * scale);
-            }
-
-            Size verdSz = TextRenderer.MeasureText(verdict, _fVerdict, new Size(contentW, 0), TextFormatFlags.WordBreak);
-            var verdLabel = new Label();
-            verdLabel.Text = verdict;
-            verdLabel.Font = _fVerdict;
-            verdLabel.ForeColor = warning ? UiTheme.WarnText : UiTheme.TextMuted;
-            verdLabel.BackColor = Color.Transparent;
-            verdLabel.SetBounds(padX, y, contentW, verdSz.Height + (int)(4 * scale));
-            Controls.Add(verdLabel);
-            y += verdSz.Height + padBottom;
+            Size bodySz = TextRenderer.MeasureText(body, _fBody, new Size(contentW, 0), TextFormatFlags.WordBreak);
+            var bodyLabel = new Label();
+            bodyLabel.Text = body;
+            bodyLabel.Font = _fBody;
+            bodyLabel.ForeColor = warning ? UiTheme.WarnText : UiTheme.TextSecondary;
+            bodyLabel.BackColor = Color.Transparent;
+            bodyLabel.SetBounds(padX, y, contentW, bodySz.Height + (int)(4 * scale));
+            Controls.Add(bodyLabel);
+            y += bodySz.Height + padY;
 
             Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
             int margin = (int)(16 * scale);
@@ -1227,7 +1197,7 @@ namespace UsbSpeedWatch
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            BackColor = UiTheme.SurfaceBg;
+            BackColor = UiTheme.CardBg;
             DoubleBuffered = true;
             AutoScaleMode = AutoScaleMode.None;
             Cursor = Cursors.Hand;
@@ -1255,7 +1225,7 @@ namespace UsbSpeedWatch
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            UiTheme.ApplyWindowChrome(Handle, true);
+            UiTheme.ApplyWindowChrome(Handle, true, false);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1264,7 +1234,7 @@ namespace UsbSpeedWatch
             e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using (var pen = new Pen(UiTheme.Border, 1f))
                 e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-            using (var path = UiTheme.RoundedRect(new RectangleF(6, 10, 4, Height - 20), 2f))
+            using (var path = UiTheme.RoundedRect(new RectangleF(6, 12, 3, Height - 24), 1.5f))
             using (var brush = new SolidBrush(_accent))
                 e.Graphics.FillPath(brush, path);
         }
@@ -1294,18 +1264,16 @@ namespace UsbSpeedWatch
             if (disposing)
             {
                 if (_close != null) _close.Dispose();
-                if (_fEyebrow != null) _fEyebrow.Dispose();
                 if (_fTitle != null) _fTitle.Dispose();
                 if (_fDevice != null) _fDevice.Dispose();
-                if (_fMeta != null) _fMeta.Dispose();
-                if (_fVerdict != null) _fVerdict.Dispose();
+                if (_fBody != null) _fBody.Dispose();
             }
             base.Dispose(disposing);
         }
     }
 
     // ------------------------------------------------------------------
-    // Device list window
+    // Device list window (flat warm rows under a serif title)
     // ------------------------------------------------------------------
     class SmoothListView : ListView
     {
@@ -1328,15 +1296,13 @@ namespace UsbSpeedWatch
         readonly Targets _targets;
         readonly Action<UsbDevice, int> _onTarget;
         readonly Action _onRescan;
-        readonly ListViewGroup _storageGroup = new ListViewGroup("USB storage");
-        readonly ListViewGroup _otherGroup = new ListViewGroup("Other USB devices");
-        readonly Font _fTitle = new Font("Segoe UI Semibold", 12.5f);
-        readonly Font _fStatus = new Font("Segoe UI", 8.75f);
-        readonly Font _fList = new Font("Segoe UI", 9.25f);
-        readonly Font _fPill = new Font("Segoe UI Semibold", 8.5f);
-        readonly Font _fHeader = new Font("Segoe UI Semibold", 8.5f);
-        readonly Font _fButton = new Font("Segoe UI Semibold", 9f);
-        readonly Font _fBadge = new Font("Segoe UI Semibold", 7.5f);
+        readonly Font _fPageTitle = new Font("Georgia", 18.5f);
+        readonly Font _fSection = new Font("Segoe UI Semibold", 9.5f);
+        readonly Font _fStatus = new Font("Segoe UI", 9f);
+        readonly Font _fList = new Font("Segoe UI", 9.5f);
+        readonly Font _fMono = new Font("Consolas", 9.25f);
+        readonly Font _fHeader = new Font("Segoe UI", 8.5f);
+        readonly Font _fButton = new Font("Segoe UI", 9.25f);
         int _hoveredIndex = -1;
 
         public ViewerForm(History history, Targets targets, Action<UsbDevice, int> onTarget, Action onRescan)
@@ -1350,47 +1316,42 @@ namespace UsbSpeedWatch
             BackColor = UiTheme.WindowBg;
             ForeColor = UiTheme.TextPrimary;
             Font = _fList;
-            ClientSize = new Size(1020, 420);
+            ClientSize = new Size(980, 440);
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(700, 280);
+            MinimumSize = new Size(680, 300);
 
             UiTheme.ApplyMenuTheme(_rowMenu);
 
             var top = new Panel();
             top.Dock = DockStyle.Top;
-            top.Height = 64;
+            top.Height = 82;
             top.BackColor = UiTheme.WindowBg;
-            top.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var pen = new Pen(UiTheme.Border, 1f))
-                    e.Graphics.DrawLine(pen, 0, top.Height - 1, top.Width, top.Height - 1);
-            };
 
-            _title.Text = "USB Speed Watch";
-            _title.Font = _fTitle;
+            _title.Text = "USB devices";
+            _title.Font = _fPageTitle;
             _title.ForeColor = UiTheme.TextPrimary;
             _title.AutoSize = true;
-            _title.Location = new Point(18, 10);
+            _title.Location = new Point(24, 16);
 
             _status.Text = "Scanning USB hubs\u2026";
             _status.Font = _fStatus;
-            _status.ForeColor = UiTheme.TextMuted;
+            _status.ForeColor = UiTheme.TextSecondary;
             _status.AutoSize = false;
-            _status.SetBounds(18, 36, 760, 20);
+            _status.SetBounds(25, 52, 740, 20);
             _status.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
             _refresh.Text = "Rescan";
             _refresh.Font = _fButton;
             _refresh.FlatStyle = FlatStyle.Flat;
-            _refresh.BackColor = UiTheme.SurfaceBg;
+            _refresh.BackColor = UiTheme.WindowBg;
             _refresh.ForeColor = UiTheme.TextPrimary;
-            _refresh.FlatAppearance.BorderColor = UiTheme.Border;
+            _refresh.FlatAppearance.BorderColor = UiTheme.ButtonBorder;
             _refresh.FlatAppearance.BorderSize = 1;
             _refresh.FlatAppearance.MouseOverBackColor = UiTheme.HoverBg;
             _refresh.FlatAppearance.MouseDownBackColor = UiTheme.SelectBg;
             _refresh.Cursor = Cursors.Hand;
-            _refresh.Size = new Size(96, 32);
-            _refresh.Location = new Point(ClientSize.Width - 114, 16);
+            _refresh.Size = new Size(86, 30);
+            _refresh.Location = new Point(ClientSize.Width - 110, 24);
             _refresh.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _refresh.Click += delegate { if (_onRescan != null) _onRescan(); };
 
@@ -1398,63 +1359,29 @@ namespace UsbSpeedWatch
             top.Controls.Add(_status);
             top.Controls.Add(_refresh);
 
-            if (Elevation.IsElevated)
-            {
-                var badge = new Label();
-                badge.Text = "ADMIN";
-                badge.Font = _fBadge;
-                badge.ForeColor = UiTheme.AccentGreen;
-                badge.BackColor = UiTheme.SurfaceBg;
-                badge.TextAlign = ContentAlignment.MiddleCenter;
-                badge.Size = new Size(54, 22);
-                badge.Location = new Point(ClientSize.Width - 178, 21);
-                badge.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-                badge.Paint += delegate(object s, PaintEventArgs e)
-                {
-                    using (var pen = new Pen(UiTheme.Border, 1f))
-                        e.Graphics.DrawRectangle(pen, 0, 0, badge.Width - 1, badge.Height - 1);
-                };
-                top.Controls.Add(badge);
-            }
+            var bodyWrap = new Panel();
+            bodyWrap.Dock = DockStyle.Fill;
+            bodyWrap.BackColor = UiTheme.WindowBg;
+            bodyWrap.Padding = new Padding(24, 4, 24, 16);
 
-            var footer = new Panel();
-            footer.Dock = DockStyle.Bottom;
-            footer.Height = 30;
-            footer.BackColor = UiTheme.WindowBg;
-            footer.Paint += delegate(object s, PaintEventArgs e)
-            {
-                using (var pen = new Pen(UiTheme.Border, 1f))
-                    e.Graphics.DrawLine(pen, 0, 0, footer.Width, 0);
-            };
-            var hint = new Label();
-            hint.Text = "Right-click a storage device to configure auto-reconnect  \u00b7  Double-click tray icon anytime to reopen";
-            hint.Font = _fStatus;
-            hint.ForeColor = UiTheme.TextMuted;
-            hint.Dock = DockStyle.Fill;
-            hint.TextAlign = ContentAlignment.MiddleLeft;
-            hint.Padding = new Padding(18, 0, 18, 0);
-            footer.Controls.Add(hint);
-
-            _rowSpacer.ImageSize = new Size(1, 34);
+            _rowSpacer.ImageSize = new Size(1, 36);
             _list.SmallImageList = _rowSpacer;
             _list.View = View.Details;
             _list.FullRowSelect = true;
             _list.HideSelection = false;
             _list.BorderStyle = BorderStyle.None;
-            _list.BackColor = UiTheme.SurfaceBg;
+            _list.BackColor = UiTheme.WindowBg;
             _list.ForeColor = UiTheme.TextPrimary;
             _list.Font = _fList;
             _list.Dock = DockStyle.Fill;
             _list.OwnerDraw = true;
-            _list.Columns.Add("Device", 260);
-            _list.Columns.Add("Link speed", 112);
-            _list.Columns.Add("Speed class", 112);
-            _list.Columns.Add("Best seen", 96);
-            _list.Columns.Add("Auto-retry", 96);
-            _list.Columns.Add("Verdict", 320);
-            _list.ShowGroups = true;
-            _list.Groups.Add(_storageGroup);
-            _list.Groups.Add(_otherGroup);
+            _list.ShowGroups = false;
+            _list.Columns.Add("Device", 250);
+            _list.Columns.Add("Link", 104);
+            _list.Columns.Add("Class", 108);
+            _list.Columns.Add("Best", 90);
+            _list.Columns.Add("Auto-retry", 92);
+            _list.Columns.Add("Status", 280);
             _list.DrawColumnHeader += OnDrawColumnHeader;
             _list.DrawItem += delegate { };
             _list.DrawSubItem += OnDrawSubItem;
@@ -1463,15 +1390,16 @@ namespace UsbSpeedWatch
             _list.MouseUp += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Right) ShowRowMenu(e.Location); };
             _list.Resize += delegate { FitLastColumn(); };
 
-            Controls.Add(_list);
+            bodyWrap.Controls.Add(_list);
+
+            Controls.Add(bodyWrap);
             Controls.Add(top);
-            Controls.Add(footer);
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            UiTheme.ApplyWindowChrome(Handle, false);
+            UiTheme.ApplyWindowChrome(Handle, false, true);
         }
 
         void FitLastColumn()
@@ -1480,11 +1408,12 @@ namespace UsbSpeedWatch
             int used = 0;
             for (int i = 0; i < 5; i++) used += _list.Columns[i].Width;
             int avail = _list.ClientSize.Width - used - 4;
-            if (avail > 180) _list.Columns[5].Width = avail;
+            if (avail > 160) _list.Columns[5].Width = avail;
         }
 
         void SetHovered(int index)
         {
+            if (index >= 0 && index < _list.Items.Count && !(_list.Items[index].Tag is UsbDevice)) index = -1;
             if (_hoveredIndex == index) return;
             int prev = _hoveredIndex;
             _hoveredIndex = index;
@@ -1500,106 +1429,130 @@ namespace UsbSpeedWatch
 
         void OnDrawColumnHeader(object sender, DrawListViewColumnHeaderEventArgs e)
         {
-            using (var bg = new SolidBrush(UiTheme.HeaderBg))
+            using (var bg = new SolidBrush(UiTheme.WindowBg))
                 e.Graphics.FillRectangle(bg, e.Bounds);
             using (var pen = new Pen(UiTheme.Border, 1f))
                 e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
-            Rectangle textRect = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 16), e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, e.Header.Text.ToUpperInvariant(), _fHeader, textRect, UiTheme.TextMuted,
+            Rectangle textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 12), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, _fHeader, textRect, UiTheme.TextSecondary,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis);
         }
 
         void OnDrawSubItem(object sender, DrawListViewSubItemEventArgs e)
         {
             UsbDevice d = e.Item.Tag as UsbDevice;
+            if (d == null)
+            {
+                // Section header row
+                using (var bg = new SolidBrush(UiTheme.WindowBg))
+                    e.Graphics.FillRectangle(bg, e.Bounds);
+                using (var pen = new Pen(UiTheme.Border, 1f))
+                    e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                if (e.ColumnIndex == 0)
+                {
+                    Rectangle r = new Rectangle(e.Bounds.X + 2, e.Bounds.Y + 6, Math.Max(0, _list.ClientSize.Width - 8), e.Bounds.Height - 6);
+                    TextRenderer.DrawText(e.Graphics, e.Item.Text, _fSection, r, UiTheme.TextPrimary,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix);
+                }
+                return;
+            }
+
             bool selected = e.Item.Selected;
             bool hovered = e.ItemIndex == _hoveredIndex;
-            Color bg = selected ? UiTheme.SelectBg : (hovered ? UiTheme.HoverBg : UiTheme.SurfaceBg);
-            using (var b = new SolidBrush(bg))
+            Color bgCol = selected ? UiTheme.SelectBg : (hovered ? UiTheme.HoverBg : UiTheme.WindowBg);
+            using (var b = new SolidBrush(bgCol))
                 e.Graphics.FillRectangle(b, e.Bounds);
-            using (var pen = new Pen(Color.FromArgb(UiTheme.IsDark ? 36 : 235, UiTheme.Border), 1f))
+            using (var pen = new Pen(UiTheme.Border, 1f))
                 e.Graphics.DrawLine(pen, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
 
-            if (e.ColumnIndex == 1 && d != null)
+            if (e.ColumnIndex == 1)
             {
                 int sev = 0;
                 if (d.IsStorage) SpeedText.Verdict(d, _history.Best(d), out sev);
-                Color accent = (d.IsStorage && sev == 1) ? UiTheme.AccentWarn
-                    : (d.Mbps >= 5000 ? UiTheme.AccentGreen : (d.Mbps >= 480 ? UiTheme.AccentBlue : UiTheme.AccentWarn));
-                DrawPill(e.Graphics, e.Bounds, e.SubItem.Text, accent);
+                Color dot = (d.IsStorage && sev == 1) ? UiTheme.Accent
+                    : (d.Mbps >= 5000 ? UiTheme.Green : (d.Mbps >= 480 ? UiTheme.TextSecondary : UiTheme.Accent));
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                int dy = e.Bounds.Y + (e.Bounds.Height - 7) / 2;
+                using (var br = new SolidBrush(dot))
+                    e.Graphics.FillEllipse(br, e.Bounds.X + 8, dy, 7, 7);
+                Rectangle tr = new Rectangle(e.Bounds.X + 21, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 25), e.Bounds.Height);
+                TextRenderer.DrawText(e.Graphics, e.SubItem.Text, _fMono, tr,
+                    (d.IsStorage && sev == 1) ? UiTheme.WarnText : UiTheme.TextPrimary,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
                 return;
             }
 
-            if (e.ColumnIndex == 4 && e.SubItem.Text != "off")
-            {
-                DrawPill(e.Graphics, e.Bounds, e.SubItem.Text, UiTheme.AccentBlue);
-                return;
-            }
-
+            Font f = (e.ColumnIndex == 3 || (e.ColumnIndex == 4 && e.SubItem.Text != "off")) ? _fMono : _fList;
             Color fg = UiTheme.TextPrimary;
             if (e.ColumnIndex == 2 || e.ColumnIndex == 3 || (e.ColumnIndex == 4 && e.SubItem.Text == "off"))
-                fg = UiTheme.TextMuted;
+                fg = UiTheme.TextSecondary;
+            else if (e.ColumnIndex == 4)
+                fg = UiTheme.Accent;
             else if (e.ColumnIndex == 5)
-                fg = (d != null && d.IsStorage && e.Item.ForeColor != UiTheme.TextPrimary) ? UiTheme.WarnText : UiTheme.TextMuted;
+                fg = (d.IsStorage && e.Item.ForeColor != UiTheme.TextPrimary) ? UiTheme.WarnText : UiTheme.TextSecondary;
 
-            Rectangle textRect = new Rectangle(e.Bounds.X + 12, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 18), e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, e.SubItem.Text, _fList, textRect, fg,
+            Rectangle textRect = new Rectangle(e.Bounds.X + 8, e.Bounds.Y, Math.Max(0, e.Bounds.Width - 14), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, e.SubItem.Text, f, textRect, fg,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
-        void DrawPill(Graphics g, Rectangle cell, string text, Color accent)
+        void AddSectionHeader(string title)
         {
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            Size sz = TextRenderer.MeasureText(text, _fPill);
-            int pw = Math.Min(cell.Width - 16, sz.Width + 14);
-            int ph = 22;
-            int px = cell.X + 10;
-            int py = cell.Y + (cell.Height - ph) / 2;
-            var rect = new RectangleF(px, py, pw, ph);
-            using (var path = UiTheme.RoundedRect(rect, 11f))
-            using (var fill = new SolidBrush(Color.FromArgb(UiTheme.IsDark ? 42 : 28, accent)))
-            using (var border = new Pen(Color.FromArgb(UiTheme.IsDark ? 110 : 90, accent), 1f))
-            {
-                g.FillPath(fill, path);
-                g.DrawPath(border, path);
-            }
-            TextRenderer.DrawText(g, text, _fPill, new Rectangle(px, py, pw, ph), accent,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            var hdr = new ListViewItem(title);
+            for (int i = 0; i < 5; i++) hdr.SubItems.Add("");
+            _list.Items.Add(hdr);
+        }
+
+        void AddDeviceRow(UsbDevice d)
+        {
+            int sev = 0;
+            string verdict = d.IsStorage ? SpeedText.Verdict(d, _history.Best(d), out sev) : "Not storage";
+            var item = new ListViewItem(d.Name);
+            item.Tag = d;
+            item.SubItems.Add(SpeedText.Speed(d.Mbps));
+            item.SubItems.Add(SpeedText.Link(d.Speed));
+            int best = _history.Best(d);
+            item.SubItems.Add(best > 0 ? SpeedText.Speed(best) : "\u2014");
+            int target = _targets.Get(d);
+            item.SubItems.Add(target > 0 ? SpeedText.Speed(target) : "off");
+            item.SubItems.Add(verdict);
+            item.ForeColor = sev == 1 ? UiTheme.WarnText : UiTheme.TextPrimary;
+            _list.Items.Add(item);
         }
 
         public void UpdateDevices(List<UsbDevice> devices)
         {
             try
             {
+                var storage = new List<UsbDevice>();
+                var other = new List<UsbDevice>();
+                foreach (UsbDevice d in devices)
+                {
+                    if (d.IsHub || d.DeviceClass == 9) continue;
+                    if (d.IsStorage) storage.Add(d);
+                    else other.Add(d);
+                }
+
                 _list.BeginUpdate();
-                int storageCount = 0;
                 try
                 {
                     _list.Items.Clear();
-                    foreach (UsbDevice d in devices)
+                    if (storage.Count > 0)
                     {
-                        if (d.IsHub || d.DeviceClass == 9) continue;
-                        int sev = 0;
-                        string verdict = d.IsStorage ? SpeedText.Verdict(d, _history.Best(d), out sev) : "Not storage (speed not judged)";
-                        var item = new ListViewItem(d.Name);
-                        item.Tag = d;
-                        item.Group = d.IsStorage ? _storageGroup : _otherGroup;
-                        if (d.IsStorage) storageCount++;
-                        item.SubItems.Add(SpeedText.Speed(d.Mbps));
-                        item.SubItems.Add(SpeedText.Link(d.Speed));
-                        int best = _history.Best(d);
-                        item.SubItems.Add(best > 0 ? SpeedText.Speed(best) : "\u2014");
-                        int target = _targets.Get(d);
-                        item.SubItems.Add(target > 0 ? SpeedText.Speed(target) : "off");
-                        item.SubItems.Add(verdict);
-                        item.ForeColor = sev == 1 ? UiTheme.WarnText : UiTheme.TextPrimary;
-                        _list.Items.Add(item);
+                        AddSectionHeader("USB storage");
+                        foreach (UsbDevice d in storage) AddDeviceRow(d);
+                    }
+                    if (other.Count > 0)
+                    {
+                        AddSectionHeader("Other USB devices");
+                        foreach (UsbDevice d in other) AddDeviceRow(d);
                     }
                 }
                 finally { _list.EndUpdate(); }
                 FitLastColumn();
-                _status.Text = storageCount + " storage  \u00b7  " + (_list.Items.Count - storageCount) + " other  \u00b7  updated " +
-                               DateTime.Now.ToString("HH:mm:ss");
+                string elev = Elevation.IsElevated ? "  \u00b7  elevated" : "";
+                _status.Text = storage.Count + " storage, " + other.Count + " other  \u00b7  updated " +
+                               DateTime.Now.ToString("HH:mm:ss") + elev + "  \u00b7  right-click a drive to auto-reconnect";
             }
             catch (Exception ex) { Log.Write("viewer update: " + ex.Message); }
         }
@@ -1608,9 +1561,9 @@ namespace UsbSpeedWatch
         {
             ListViewItem item = _list.GetItemAt(where.X, where.Y);
             if (item == null) return;
-            item.Selected = true;
             UsbDevice d = item.Tag as UsbDevice;
             if (d == null || !d.IsStorage) return;
+            item.Selected = true;
 
             _rowMenu.Items.Clear();
             if (!d.HasSerial)
@@ -1651,13 +1604,13 @@ namespace UsbSpeedWatch
             {
                 _rowMenu.Dispose();
                 _rowSpacer.Dispose();
-                _fTitle.Dispose();
+                _fPageTitle.Dispose();
+                _fSection.Dispose();
                 _fStatus.Dispose();
                 _fList.Dispose();
-                _fPill.Dispose();
+                _fMono.Dispose();
                 _fHeader.Dispose();
                 _fButton.Dispose();
-                _fBadge.Dispose();
             }
             base.Dispose(disposing);
         }
