@@ -65,7 +65,7 @@ If you decline, nothing is changed and the drive is only reported.
 ## Files
 
     UsbSpeedWatch/
-      UsbSpeedWatch.exe   the app (single file, ~55 KB)
+      UsbSpeedWatch.exe   the app (single file, ~66 KB)
       UsbSpeedWatch.cs    source
       build.ps1           rebuild with Windows' built-in compiler
       README.md           this file
