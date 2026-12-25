@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -133,6 +135,7 @@ namespace UsbSpeedWatch
         const uint IOCTL_NODE_INFO = 0x00220408;
         const uint IOCTL_CONN_EX = 0x00220448;
         const uint IOCTL_CONN_EX_V2 = 0x0022045C;
+        const uint IOCTL_CONN_DRIVERKEY = 0x00220420;
         const uint IOCTL_DESCRIPTOR = 0x00220410;
         const int CR_BUFFER_SMALL = 0x1A;
 
@@ -140,6 +143,7 @@ namespace UsbSpeedWatch
 
         class CachedStrings
         {
+            public string HubPath;
             public string Product;
             public string Serial;
         }
@@ -169,7 +173,10 @@ namespace UsbSpeedWatch
             var v2Buf = new byte[16];
             var descReq = new byte[12 + 255];
             var descOut = new byte[12 + 255];
+            var driverKeyBuf = new byte[1024];
             var seenCacheKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var currentHubs = new HashSet<string>(hubs, StringComparer.OrdinalIgnoreCase);
+            var succeededHubs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (string hub in hubs)
             {
@@ -223,33 +230,46 @@ namespace UsbSpeedWatch
                             byte iSerial = buf[20];
                             if (iProduct != 0 || iSerial != 0)
                             {
+                                ushort bcdDevice = BitConverter.ToUInt16(buf, 16);
                                 ushort devAddr = BitConverter.ToUInt16(buf, 25);
-                                string cKey = hub + "|" + port + "|" + d.Vid + "|" + d.Pid + "|" + devAddr;
-                                seenCacheKeys.Add(cKey);
-                                CachedStrings cached = null;
-                                lock (_cacheLock) _stringCache.TryGetValue(cKey, out cached);
-                                if (cached != null)
+                                string driverKey = GetDriverKeyName(h, port, driverKeyBuf);
+                                if (!string.IsNullOrEmpty(driverKey))
                                 {
-                                    d.Product = cached.Product;
-                                    d.Serial = cached.Serial;
+                                    string cKey = hub + "|" + port + "|" + d.Vid + "|" + d.Pid + "|" + bcdDevice + "|" + devAddr + "|" + iProduct + "|" + iSerial + "|" + driverKey;
+                                    seenCacheKeys.Add(cKey);
+                                    CachedStrings cached = null;
+                                    lock (_cacheLock) _stringCache.TryGetValue(cKey, out cached);
+                                    if (cached != null)
+                                    {
+                                        d.Product = cached.Product;
+                                        d.Serial = cached.Serial;
+                                    }
+                                    else
+                                    {
+                                        ushort langId = QueryLangId(h, port, descReq, descOut);
+                                        if (iProduct != 0) d.Product = StringDescriptor(h, port, iProduct, langId, descReq, descOut);
+                                        if (iSerial != 0) d.Serial = StringDescriptor(h, port, iSerial, langId, descReq, descOut);
+                                        if ((iProduct == 0 || d.Product != null) && (iSerial == 0 || d.Serial != null))
+                                        {
+                                            var cs = new CachedStrings();
+                                            cs.HubPath = hub;
+                                            cs.Product = d.Product;
+                                            cs.Serial = d.Serial;
+                                            lock (_cacheLock) _stringCache[cKey] = cs;
+                                        }
+                                    }
                                 }
                                 else
                                 {
                                     ushort langId = QueryLangId(h, port, descReq, descOut);
                                     if (iProduct != 0) d.Product = StringDescriptor(h, port, iProduct, langId, descReq, descOut);
                                     if (iSerial != 0) d.Serial = StringDescriptor(h, port, iSerial, langId, descReq, descOut);
-                                    if ((iProduct == 0 || d.Product != null) && (iSerial == 0 || d.Serial != null))
-                                    {
-                                        var cs = new CachedStrings();
-                                        cs.Product = d.Product;
-                                        cs.Serial = d.Serial;
-                                        lock (_cacheLock) _stringCache[cKey] = cs;
-                                    }
                                 }
                             }
                         }
                         res.Devices.Add(d);
                     }
+                    succeededHubs.Add(hub);
                 }
                 catch (Exception ex)
                 {
@@ -259,17 +279,36 @@ namespace UsbSpeedWatch
                 finally { CloseHandle(h); }
             }
 
-            if (!res.HubEnumFailed && res.FailedHubs.Count == 0)
+            if (!res.HubEnumFailed)
             {
                 lock (_cacheLock)
                 {
                     var stale = new List<string>();
-                    foreach (string k in _stringCache.Keys)
-                        if (!seenCacheKeys.Contains(k)) stale.Add(k);
+                    foreach (var kv in _stringCache)
+                    {
+                        bool hubSucceeded = succeededHubs.Contains(kv.Value.HubPath);
+                        bool hubRemoved = !currentHubs.Contains(kv.Value.HubPath);
+                        if ((hubSucceeded || hubRemoved) && !seenCacheKeys.Contains(kv.Key))
+                            stale.Add(kv.Key);
+                    }
                     foreach (string k in stale) _stringCache.Remove(k);
                 }
             }
             return res;
+        }
+
+        internal static string GetDriverKeyName(IntPtr hubHandle, int port, byte[] buf)
+        {
+            Array.Clear(buf, 0, Math.Min(8, buf.Length));
+            BitConverter.GetBytes((uint)port).CopyTo(buf, 0);
+            uint ret;
+            if (!DeviceIoControl(hubHandle, IOCTL_CONN_DRIVERKEY, buf, (uint)buf.Length, buf, (uint)buf.Length, out ret, IntPtr.Zero) || ret <= 8)
+                return null;
+            int bytes = ((int)Math.Min(ret, (uint)buf.Length) - 8) & ~1;
+            if (bytes <= 0) return null;
+            string s = Encoding.Unicode.GetString(buf, 8, bytes);
+            int nul = s.IndexOf('\0');
+            return (nul >= 0 ? s.Substring(0, nul) : s).Trim();
         }
 
         static List<string> HubPaths(out bool failed)
@@ -546,20 +585,22 @@ namespace UsbSpeedWatch
                     return false;
                 }
 
-                // A prepared device may no longer expose its descriptors. Only a
-                // confirmed change of identity rules out cycling the port here.
-                bool replaced = UsbScanner.VerifyDeviceAtPort(d.HubPath, d.Port, d.Vid, d.Pid, d.Serial) == PortIdentity.Mismatch;
+                // Abort the port cycle if device identity cannot be re-verified after prepare.
+                PortIdentity afterIdentity = UsbScanner.VerifyDeviceAtPort(d.HubPath, d.Port, d.Vid, d.Pid, d.Serial);
+                bool skipped = afterIdentity != PortIdentity.Match;
                 int code = 0;
-                if (!replaced && CyclePort(d.HubPath, d.Port, out code)) return true;
+                if (!skipped && CyclePort(d.HubPath, d.Port, out code)) return true;
 
                 // Restore the original devnode if the cycle was skipped or failed.
                 int restoreCr = CM_Setup_DevNode(data.DevInst, CM_SETUP_DEVNODE_READY);
                 if (restoreCr != CR_SUCCESS && parentDevInst != 0)
                     CM_Reenumerate_DevNode(parentDevInst, 0);
 
-                if (replaced)
+                if (skipped)
                 {
-                    error = "A different device is now on the USB port; skipped reconnect for " + d.Name + ".";
+                    error = afterIdentity == PortIdentity.Mismatch
+                        ? "A different device is now on the USB port; skipped reconnect for " + d.Name + "."
+                        : "Could not re-verify " + d.Name + " on its USB port; skipped reconnect.";
                     return false;
                 }
 
@@ -581,16 +622,7 @@ namespace UsbSpeedWatch
             if (h == new IntPtr(-1)) return null;
             try
             {
-                var buf = new byte[1024];
-                BitConverter.GetBytes((uint)port).CopyTo(buf, 0);
-                uint ret;
-                if (!DeviceIoControl(h, IOCTL_CONN_DRIVERKEY, buf, (uint)buf.Length, buf, (uint)buf.Length, out ret, IntPtr.Zero) || ret <= 8)
-                    return null;
-                int bytes = ((int)Math.Min(ret, (uint)buf.Length) - 8) & ~1;
-                if (bytes <= 0) return null;
-                string s = Encoding.Unicode.GetString(buf, 8, bytes);
-                int nul = s.IndexOf('\0');
-                return (nul >= 0 ? s.Substring(0, nul) : s).Trim();
+                return UsbScanner.GetDriverKeyName(h, port, new byte[1024]);
             }
             finally { CloseHandle(h); }
         }
@@ -774,27 +806,171 @@ namespace UsbSpeedWatch
     }
 
     // ------------------------------------------------------------------
-    // Tiny history store: "%LOCALAPPDATA%\UsbSpeedWatch\devices.txt"
+    // Data storage boundary: elevated instances use "%ProgramData%\UsbSpeedWatch"
+    // restricted to Administrators and SYSTEM; non-elevated instances stay per-user
+    // under "%LOCALAPPDATA%\UsbSpeedWatch".
+    // ------------------------------------------------------------------
+    static class AppStorage
+    {
+        const uint FILE_READ_ATTRIBUTES = 0x00000080;
+        const uint FILE_SHARE_ALL = 0x00000007;
+        const uint OPEN_EXISTING = 3;
+        const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+        const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint FileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION info);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr h);
+
+        public static string Dir
+        {
+            get
+            {
+                Environment.SpecialFolder root = Elevation.IsElevated
+                    ? Environment.SpecialFolder.CommonApplicationData
+                    : Environment.SpecialFolder.LocalApplicationData;
+                return Path.Combine(Environment.GetFolderPath(root), "UsbSpeedWatch");
+            }
+        }
+
+        static DirectorySecurity CreateRestrictedSecurity()
+        {
+            var ds = new DirectorySecurity();
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            ds.SetAccessRuleProtection(true, false);
+            ds.SetOwner(admins);
+            ds.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            ds.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            return ds;
+        }
+
+        public static string EnsureDir()
+        {
+            string dir = Dir;
+            if (!Elevation.IsElevated)
+            {
+                Directory.CreateDirectory(dir);
+                RejectReparsePoint(dir, true);
+                return dir;
+            }
+            DirectorySecurity ds = CreateRestrictedSecurity();
+            if (!Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir, ds);
+                return dir;
+            }
+            RejectReparsePoint(dir, true);
+            Directory.SetAccessControl(dir, ds);
+            return dir;
+        }
+
+        public static void RejectReparsePoint(string path, bool isDirectory)
+        {
+            uint flags = FILE_FLAG_OPEN_REPARSE_POINT | (isDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0u);
+            IntPtr h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, flags, IntPtr.Zero);
+            if (h == new IntPtr(-1)) return;
+            try
+            {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info))
+                    throw new IOException("Could not inspect file metadata: " + path);
+                if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    throw new IOException("Refusing to use reparse point: " + path);
+            }
+            finally { CloseHandle(h); }
+        }
+
+        public static void ValidateExistingFile(string path)
+        {
+            if (!File.Exists(path)) return;
+            IntPtr h = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+            if (h == new IntPtr(-1))
+                throw new IOException("Could not inspect file metadata: " + path);
+            try
+            {
+                BY_HANDLE_FILE_INFORMATION info;
+                if (!GetFileInformationByHandle(h, out info))
+                    throw new IOException("Could not inspect file metadata: " + path);
+                if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    throw new IOException("Refusing to use symlink/reparse point: " + path);
+                if (info.NumberOfLinks > 1)
+                    throw new IOException("Refusing to use hard-linked file: " + path);
+            }
+            finally { CloseHandle(h); }
+        }
+
+        public static string[] ReadLinesSafe(string path)
+        {
+            if (Elevation.IsElevated) EnsureDir();
+            if (!File.Exists(path)) return null;
+            ValidateExistingFile(path);
+            return File.ReadAllLines(path);
+        }
+
+        public static void AtomicWrite(string path, string content)
+        {
+            string dir = EnsureDir();
+            string fullPath = Path.Combine(dir, Path.GetFileName(path));
+            ValidateExistingFile(fullPath);
+            string tmp = Path.Combine(dir, Path.GetFileName(fullPath) + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                byte[] bytes = Encoding.UTF8.GetPreamble();
+                byte[] text = Encoding.UTF8.GetBytes(content);
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Write(text, 0, text.Length);
+                    fs.Flush(true);
+                }
+                ValidateExistingFile(fullPath);
+                if (File.Exists(fullPath)) File.Replace(tmp, fullPath, null);
+                else File.Move(tmp, fullPath);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Tiny history store: devices.txt in AppStorage.Dir
     // ------------------------------------------------------------------
     class History
     {
         readonly Dictionary<string, int> _best = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, string> _names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        static string Dir
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UsbSpeedWatch"); }
-        }
+        static string Dir { get { return AppStorage.Dir; } }
         static string FilePath { get { return Path.Combine(Dir, "devices.txt"); } }
         public static string DumpPath { get { return Path.Combine(Dir, "last-scan.txt"); } }
 
         public static void AtomicWrite(string path, string content)
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            string tmp = path + ".tmp";
-            File.WriteAllText(tmp, content, Encoding.UTF8);
-            if (File.Exists(path)) File.Replace(tmp, path, null);
-            else File.Move(tmp, path);
+            AppStorage.AtomicWrite(path, content);
         }
 
         public static History Load()
@@ -802,8 +978,9 @@ namespace UsbSpeedWatch
             var h = new History();
             try
             {
-                if (!File.Exists(FilePath)) return h;
-                foreach (string line in File.ReadAllLines(FilePath))
+                string[] lines = AppStorage.ReadLinesSafe(FilePath);
+                if (lines == null) return h;
+                foreach (string line in lines)
                 {
                     string[] p = line.Split('\t');
                     if (p.Length < 2) continue;
@@ -872,7 +1049,7 @@ namespace UsbSpeedWatch
     }
 
     // ------------------------------------------------------------------
-    // Per-drive auto-reconnect targets: "%LOCALAPPDATA%\UsbSpeedWatch\targets.txt"
+    // Per-drive auto-reconnect targets: targets.txt in AppStorage.Dir
     // ------------------------------------------------------------------
     class Targets
     {
@@ -880,7 +1057,7 @@ namespace UsbSpeedWatch
 
         static string FilePath
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UsbSpeedWatch", "targets.txt"); }
+            get { return Path.Combine(AppStorage.Dir, "targets.txt"); }
         }
 
         static bool IsValidTarget(int mbps)
@@ -893,8 +1070,9 @@ namespace UsbSpeedWatch
             var t = new Targets();
             try
             {
-                if (!File.Exists(FilePath)) return t;
-                foreach (string line in File.ReadAllLines(FilePath))
+                string[] lines = AppStorage.ReadLinesSafe(FilePath);
+                if (lines == null) return t;
+                foreach (string line in lines)
                 {
                     string[] p = line.Split('\t');
                     int mbps;
@@ -950,7 +1128,7 @@ namespace UsbSpeedWatch
 
         static string PathName
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UsbSpeedWatch", "error.log"); }
+            get { return Path.Combine(AppStorage.Dir, "error.log"); }
         }
 
         // Set USBSPEEDWATCH_DEBUG=1 to get device-change and scan lines in error.log.
@@ -967,10 +1145,14 @@ namespace UsbSpeedWatch
             {
                 try
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(PathName));
-                    var fi = new FileInfo(PathName);
+                    string dir = AppStorage.EnsureDir();
+                    string path = Path.Combine(dir, "error.log");
+                    AppStorage.ValidateExistingFile(path);
+                    var fi = new FileInfo(path);
                     if (fi.Exists && fi.Length > 65536) fi.Delete();
-                    File.AppendAllText(PathName, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + message + "\r\n");
+                    using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read))
+                    using (var sw = new StreamWriter(fs, Encoding.UTF8))
+                        sw.Write(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + message + "\r\n");
                 }
                 catch { }   // logging must never take the app down
             }
@@ -1986,7 +2168,7 @@ namespace UsbSpeedWatch
         bool _startupDone;
         bool _showViewerAfterStartup;
         bool _muted;
-        bool _exiting;
+        volatile bool _exiting;
         bool _scanRunning;
         bool _scanQueued;
         bool _queuedNotify;
@@ -2557,6 +2739,12 @@ namespace UsbSpeedWatch
             }
             if (on)
             {
+                if (Elevation.TaskExists())
+                {
+                    using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                        if (k != null) k.DeleteValue(RunValue, false);
+                    return;
+                }
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
                     if (k != null) k.SetValue(RunValue, "\"" + Application.ExecutablePath + "\"");
                 return;
@@ -2702,39 +2890,11 @@ namespace UsbSpeedWatch
 
         public static bool TaskExists()
         {
-            object svc = null, folder = null, task = null;
             try
             {
-                Type t = Type.GetTypeFromProgID("Schedule.Service");
-                if (t == null) return false;
-                svc = Activator.CreateInstance(t);
-                t.InvokeMember("Connect", System.Reflection.BindingFlags.InvokeMethod, null, svc, null);
-                folder = t.InvokeMember("GetFolder", System.Reflection.BindingFlags.InvokeMethod, null, svc, new object[] { "\\" });
-                task = folder.GetType().InvokeMember("GetTask", System.Reflection.BindingFlags.InvokeMethod, null, folder, new object[] { TaskName });
-                return task != null;
+                return RunHidden(SchTasksPath(), "/Query /TN \"" + TaskName + "\"") == 0;
             }
-            catch (System.Reflection.TargetInvocationException tie)
-            {
-                Exception inner = tie.InnerException;
-                if (inner is FileNotFoundException) return false;
-                if (inner is UnauthorizedAccessException) return true;
-                var com = inner as COMException;
-                if (com != null)
-                {
-                    if ((uint)com.ErrorCode == 0x80070002u) return false; // ERROR_FILE_NOT_FOUND
-                    if ((uint)com.ErrorCode == 0x80070005u) return true;  // E_ACCESSDENIED (task exists)
-                }
-                return false;
-            }
-            catch (FileNotFoundException) { return false; }
-            catch (UnauthorizedAccessException) { return true; }
             catch { return false; }
-            finally
-            {
-                if (task != null) try { Marshal.FinalReleaseComObject(task); } catch { }
-                if (folder != null) try { Marshal.FinalReleaseComObject(folder); } catch { }
-                if (svc != null) try { Marshal.FinalReleaseComObject(svc); } catch { }
-            }
         }
 
         static int RunHidden(string fileName, string arguments)
